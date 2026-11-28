@@ -633,3 +633,86 @@ Both counts include the entries of components that have been removed since they 
 queued; such an entry is dropped when the queue reaches it.
 
 The WP non-Static queue is separate: `wp_pending` is its current job count and `wp_queue_age_max_s` the current oldest pending creation age in sim seconds. `wp_check_n`, `wp_check_instances`, `wp_check_ms`, `wp_entity_added`, `wp_entity_removed` and `wp_entity_ms` accumulate since the previous sync log line; `wp_check_max_ms` is the largest single check in that interval. `wp_inrange_added`/`wp_inrange_ms` describe only this Update's adds of parts already inside some sensor's raw range when the queue was built, including upload and the first API wait. `wp_sync_bound_s`/`wp_create_latency_s`/`wp_margin_m` describe this sync's horizon; `wp_violations` counts violations since the previous line, while `wp_deadline_syncs` is cumulative. `wp_promoted` is the current promoted-candidate count. `wp_entities_total` counts regular + all ISM instances + live skeletal entities (excluding synthetic ground); `wp_nonstatic_registered` counts regular/ISM non-Static entities including Stationary, excluding skeletal. The old `entities` key remains the regular entity-map count. Audit `missing_wp_culled_in_range` counts known WP candidates missing within raw range, including pending jobs; it is not a Static mesh creation queue count.
+
+## Telemetry switches (default off)
+
+Three independent switches print grep-friendly `key=value` lines to stderr in every build configuration (Shipping
+included). All three are off by default; when off, the code paths they add only read a cached bool. A value the server
+cannot measure is printed as `unavailable` together with a `<key>_reason=`, never as 0.
+
+| Switch | CVar | Line | What it counts |
+|---|---|---|---|
+| `-lidar-work-counters=1`, `-lidar-work-counters-every=N` (default 40) | `carla.Lidar.WorkCounters`, `carla.Lidar.WorkCountersEvery` | `lidar_work` | Per lidar (RGL and ray_cast; not `sensor.lidar.hss_lidar`): cumulative scans and rays. |
+| `-rgl-memory-telemetry=1` | `rgl.Telemetry.Memory` | `rgl_memory` | The RGL scene's entities and the unique mesh upload volume, after each scene sync and around the last sensor's unregister. |
+| `-texture-pressure-telemetry=1`, `-texture-pressure-telemetry-every=N` (default 40) | (none) | `texture_pressure` | The texture streaming pool, the RHI's texture memory and the 2D textures' resident mips. Independent of the lidar backend. |
+
+### `lidar_work`
+
+```text
+lidar_work kind=registered|periodic|final backend=rgl|ray_cast|ray_cast_semantic inst=<n> actor_id=<id|unavailable> sensor=0x<hex>
+  frame=<CARLA frame> sim_t=<s|unavailable> every=<N> frame_first= frame_last= sim_t_first= sim_t_last=
+  scans_ok= scans_failed= scans_skipped= skip_last_reason= rays_known=<0|1> rays_attempted= rays_per_scan_last=
+  rays_masked= rays_dropped= ray_setup= mask_setup= scans_ok_rays_unknown= readback_ok= readback_failed= [<key>_reason=...]
+```
+
+- `kind=registered` is printed once when a sensor starts counting, with every count 0
+  (the zero baseline; RGL rays: below). `periodic` lines follow at the first scan on or after each multiple of N CARLA frames, and `final` when the sensor ends. The
+  values are cumulative: take differences between lines.
+- `inst` numbers each counter set within the process. The CARLA actor id is not known yet on the `registered` line
+  (`actor_id_reason=not_registered_yet`); the first line that carries one binds it to the `inst`.
+- RGL: `rays_attempted` is the pattern's rays times the accepted graph runs (an accepted run is not a finished GPU
+  job). Rays cut by the ray mask go to `rays_masked`. Once a ray or mask setup failed, the rays columns stay
+  `unavailable` for that `inst` (`rays_known=0`). `readback_*` counts scans whose points were read back.
+- ray_cast: `rays_attempted` counts the rays traced after the drop-off; `rays_dropped` the rays it removed.
+- `ray_setup=` / `mask_setup=` (RGL): `ok`, `failed`, `none` (no ray mask; `mask_setup` only), or `not_run` (not set
+  up yet: no scan has run, e.g. on the `registered` line, or the sensor has no RGL session). ray_cast prints
+  `not_applicable`. Until the RGL ray setup has succeeded (`ray_setup=not_run`, e.g. the `registered` line), the rays
+  columns are `unavailable` with `rays_known=0 rays_reason=ray_setup_not_run`, not 0.
+- An RGL lidar without a session (no RGL backend, or the session could not be created) still prints `registered` and
+  `final`; each of its ticks counts as a skip with `skip_last_reason=no_session`, and its rays columns stay
+  `unavailable` (`rays_reason=ray_setup_not_run`).
+
+### `rgl_memory`
+
+```text
+rgl_memory phase=post_sync|pre_last_unregister|post_last_unregister frame= t= scene_t= gframe= sync_serial= sensors=
+  entities_regular*= ism_components= ism_instances*= meshes_cached= meshes_live= meshes_idle= meshes_geom_unknown=
+  bytes_complete=<0|1> unique_vertices= unique_triangles= unique_bytes= static_exclusive_bytes= nonstatic_exclusive_bytes=
+  cross_mobility_shared_bytes= idle_unique_bytes= regular_exclusive_bytes= ism_exclusive_bytes= regular_ism_shared_bytes=
+  ref_expanded_bytes= uploads_ok_total= mesh_destroy_ok_total= destroyed_bytes_total= idle_destroyed_total= skeletal*=
+  cutout_*= ground_bytes= device_resident_bytes=unavailable cuda=unavailable telemetry_ms=
+rgl_memory_unregister_miss reason=sensor_not_registered manager_initialized= sensors= frame= t= scene_t=
+```
+
+- `frame=` and `t=` (the episode time) are read together when the line is printed; `scene_t=` is the simulation time
+  of the scene's last update. A time that is not known is `unavailable` with `t_reason=` / `scene_t_reason=`, never 0.
+- Mesh bytes are what the server uploads to RGL: 12 B per vertex and 12 B per triangle, each unique mesh counted once.
+  The mobility buckets (`static_exclusive`, `nonstatic_exclusive`, `cross_mobility_shared`) and the regular / ISM
+  buckets are two separate splits of the same volume; do not add them up.
+- A mesh uploaded before the switch came on has no recorded geometry: it is counted in `meshes_geom_unknown`, left out
+  of the sums, and `bytes_complete=0`. The `*_total` counts are cumulative.
+- `skeletal_anim_bytes_est` is an estimate (24 B per vertex per live entity). The GPU-resident size (acceleration
+  structures, buffers) has no counter in RGL and is always `unavailable`.
+
+### `texture_pressure`
+
+```text
+texture_pressure kind=config|sample frame= sim_t= gframe= world_serial= pool_cvar_mib= pool_cvar_setby= fixed_pool_cvar=
+  fixed_pool_setby= limit_to_vram_cvar= limit_to_vram_setby= fully_load_used_textures_cvar= vram_percentage=
+  pool_bytes= pool_limited= total_graphics_bytes= rhi_pool_tracked_bytes= rhi_nonpool_bytes= rhi_pool_headroom_bytes=
+  rhi_over_pool= textures_scanned= resident_bytes= requested_bytes= full_bytes= textures_below_requested=
+  textures_below_full= textures_stream_pending= textures_excluded_*= resident_drop_bytes= resident_drop_textures=
+  drop_substitute=net_resident_decrease_between_samples required_bytes=unavailable ... evicted_bytes=unavailable scan_ms=
+```
+
+- `kind=config` (the pool's settings only) is printed on the first sample and whenever one of them changes; `sample`
+  every N CARLA frames. Each game world has its own schedule, `world_serial` and drop baseline; a CARLA frame below
+  that world's last one (a new episode) starts it over with a new `world_serial` (`resident_drop_reason=frame_rollback`).
+- The RHI, pool and residency columns need an initialized Vulkan RHI with texture streaming on; otherwise they are
+  `unavailable` with `rhi_reason=` / `pool_reason=` / `residency_reason=` (a null RHI reports its initial values, which
+  are not usage). The streamer's required / wanted / budget values are not updated in Shipping and no eviction counter
+  was found, so those columns are always `unavailable`.
+- `resident_drop_*` is an approximation, not an eviction counter: per texture, the decrease of resident bytes between
+  two samples. It can over-count a texture recreated in place, under-count a texture that dropped and partly came back,
+  and miss one that dropped and came back between samples. Judge texture pressure mainly by `pool_bytes` against
+  `rhi_pool_tracked_bytes` / `rhi_over_pool` and by `textures_below_requested`; use the drop as supporting evidence only.

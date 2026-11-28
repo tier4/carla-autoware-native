@@ -12,6 +12,7 @@
 #include "Carla/Actor/ActorDefinition.h"
 #include "Carla/Sensor/LidarDescription.h"
 #include "Carla/Actor/ActorBlueprintFunctionLibrary.h"
+#include "Carla/Sensor/LidarWorkCounters.h"
 
 #include <util/disable-ue4-macros.h>
 #include <carla/sensor/data/SemanticLidarData.h>
@@ -49,6 +50,21 @@ public:
   void GetMirrorState(carla::multigpu::SensorState &State) const override;
 
   void SetMirrorState(const carla::multigpu::SensorState &State) override;
+
+  /// Lidar work counters (-lidar-work-counters=1): folds the last SimulateLidar into this sensor's counters and prints
+  /// a periodic lidar_work line when due. Game thread, outside the physics lock (SendData calls it first). With the
+  /// counters off it reads one cached bool and returns.
+  void FoldWorkCounters()
+  {
+    if (bWorkCounters)
+    {
+      FoldWorkCountersEnabled();
+    }
+  }
+
+  /// Test seam: start (or stop) the counters of this sensor as BeginPlay would with the switch on.
+  void SetWorkCountersEnabled_ForTest(bool bEnable);
+  const FLidarWorkCounters &GetWorkCounters_ForTest() const { return WorkCounters; }
 
 protected:
   virtual void BeginPlay() override;
@@ -158,5 +174,26 @@ private:
   FSemanticLidarData SemanticLidarData;
 
   std::vector<std::vector<FSemanticDetection>> SemanticDetections;
+
+  // ---- Lidar work counters (-lidar-work-counters=1; LidarWorkCounters.h) ----
+
+  /// Decided on the game thread in BeginPlay, before any SimulateLidar is dispatched; the worker only reads it.
+  bool bWorkCounters = false;
+
+  /// What the last SimulateLidar did, written by that lidar's task outside the channel ParallelFor and read by the
+  /// game thread in SendData after the subsystem waited for the task (happens-before). No bit is counted on the worker.
+  struct FWorkPending
+  {
+    bool bSet = false;
+    bool bSkipped = false;   // no point requested (zero_points)
+    uint32 Channels = 0;
+    uint32 Points = 0;       // points per channel after rounding
+  };
+  FWorkPending WorkPending;
+
+  FLidarWorkCounters WorkCounters;
+
+  void StartWorkCounters();
+  void FoldWorkCountersEnabled();
 
 };

@@ -28,6 +28,49 @@ struct FRGLTickResult
     TArray<float> WorldIntensities;
 };
 
+/// Why a lidar tick did not scan (lidar_work skip_last_reason=). NoSession is counted by the sensor (no session to
+/// write to); ZeroPoints is the ray_cast lidars' (no point requested this tick).
+enum class ELidarWorkSkip : uint8
+{
+    None,
+    NoSession,
+    InvalidNodes,
+    NoRays,
+    ZeroScale,
+    ZeroPoints,
+};
+
+/// State of a ray pattern / ray mask setup step of an RGL session, as the work counters saw it.
+/// NotRun = not run since the counters were enabled; None = (mask only) the pattern has no mask.
+enum class ERGLSetupState : uint8
+{
+    NotRun,
+    Ok,
+    Failed,
+    None,
+};
+
+/// Work counters of one RGL session (-lidar-work-counters=1), cumulative since IRGLBackend::EnableWorkCounters.
+/// Plain data: the backend fills it only for a session whose counters were enabled; with the switch off nothing is
+/// written. The setup states travel with the counts so that the sensor decides rays_known= from one snapshot.
+struct FRGLWorkCounters
+{
+    uint64 ScansOk = 0;              // rgl_graph_run accepted (not a GPU completion)
+    uint64 ScansFailed = 0;          // rgl_graph_run returned an error
+    uint64 ScansSkipped = 0;         // early returns of Tick after the session was found
+    ELidarWorkSkip SkipLastReason = ELidarWorkSkip::None;
+    uint64 RaysAttempted = 0;        // CachedTotalRays per accepted run, only while RaySetup == Ok
+    uint64 RaysMasked = 0;           // rays cut by the ray mask per accepted run, only while MaskSetup == Ok
+    uint64 ScansOkRaysUnknown = 0;   // accepted runs counted while RaySetup != Ok
+    ERGLSetupState RaySetup = ERGLSetupState::NotRun;
+    ERGLSetupState MaskSetup = ERGLSetupState::NotRun;
+    uint32 RaySetupFailures = 0;
+    uint32 MaskSetupFailures = 0;
+    int32 RaysPerScan = 0;           // CachedTotalRays of the current pattern (0 = none yet)
+    uint64 ReadbackOk = 0;           // result read-backs (bNeedResults) that succeeded, zero points included
+    uint64 ReadbackFailed = 0;
+};
+
 class IRGLBackend
 {
 public:
@@ -54,6 +97,11 @@ public:
     /// a sensor's carrier keep their registration at any distance, and the stream warning looks at the carrier's
     /// streaming source). The sensor calls it every tick before Tick().
     virtual void SetAuditParent(FRGLSessionHandle /*Handle*/, AActor* /*RootParent*/) {}
+    /// Work counters (-lidar-work-counters=1): from now on the session counts its scans, rays and setup outcomes into an
+    /// FRGLWorkCounters. Sessions never enabled count nothing (the default path is unchanged).
+    virtual void EnableWorkCounters(FRGLSessionHandle /*Handle*/) {}
+    /// Copies the session's counters into Out. False = no counters (not enabled, no session, or no backend support).
+    virtual bool GetWorkCounters(FRGLSessionHandle /*Handle*/, FRGLWorkCounters& /*Out*/) const { return false; }
 };
 
 class CARLA_API FRGLBackendRegistry

@@ -78,6 +78,11 @@ struct FRGLSession
     bool bHitDumpReported = false;             // first written file announced
     bool bHitDumpFailureReported = false;      // first failure announced
 
+    // ---- Work counters (-lidar-work-counters=1; IRGLBackend::EnableWorkCounters). Off: never written ----
+    bool bWorkCounters = false;
+    int32 CachedMaskedRays = 0;                // rays the cached pattern's mask cuts (0 = no mask)
+    FRGLWorkCounters Work;
+
     bool AllNodesValid() const
     {
         return UseRaysNode && SetRangeNode && RaysTransformNode && RaytraceNode &&
@@ -107,6 +112,8 @@ public:
         bool bNeedWorldPoints) override;
     virtual void SetSelfCutout(FRGLSessionHandle Handle, AActor* Vehicle, float RadiusCm) override;
     virtual void SetAuditParent(FRGLSessionHandle Handle, AActor* RootParent) override;
+    virtual void EnableWorkCounters(FRGLSessionHandle Handle) override;
+    virtual bool GetWorkCounters(FRGLSessionHandle Handle, FRGLWorkCounters& Out) const override;
 
 private:
     double SimulationTime = -1.0;  // Elapsed since episode start; -1 = not set

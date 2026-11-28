@@ -5,7 +5,8 @@
 // BaseFor slots in use: 0-9, 16, 20, 77, 81 (SceneAudit), 10-15, 17-19, 21-27, 31-38, 40, 44-51, 60, 61-76, 78-80,
 // 82-84 (SceneSync; 12 by the two level-sync tests, 44 by the sync-clock tests, 45 by the three in-range create tests,
 // 48 by RangeEdgeGapClosed, 49-50 by the ISM re-evaluation when every Update syncs, 51 by the live clock change).
-// Free: 28-30, 39, 41-43, 52-59, 85 and up. Give each new test a slot nobody else uses.
+// 85-94 (MemoryTelemetry), 95-98 (LidarWork; 97 by Carla.LidarWork.RayCastCountsAfterDropoff in the Carla module).
+// Free: 28-30, 39, 41-43, 52-59, 99 and up. Give each new test a slot nobody else uses.
 
 #pragma once
 

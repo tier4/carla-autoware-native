@@ -49,6 +49,30 @@
     } while (0)
 #endif
 
+// RGL_CHECK with the status kept in OutStatus (the work counters need it; RGL_CHECK drops it). The log line is
+// RGL_CHECK's, word for word.
+#ifndef RGL_CHECK_STATUS
+#define RGL_CHECK_STATUS(OutStatus, call)                                     \
+    do {                                                                      \
+        (OutStatus) = (call);                                                 \
+        if ((OutStatus) != RGL_SUCCESS) {                                     \
+            const char* _err = nullptr;                                       \
+            rgl_get_last_error_string(&_err);                                 \
+            UE_LOG(LogCarlaRGL, Error,                                        \
+                   TEXT("RGL error in %s: %s"),                               \
+                   TEXT(#call),                                               \
+                   _err ? *FString(UTF8_TO_TCHAR(_err)) : TEXT("unknown"));   \
+        }                                                                     \
+    } while (0)
+#endif
+
+// Work counters (-lidar-work-counters=1): one early return of Tick, for a session whose counters are on.
+static void RglWorkSkip(FRGLSession* Session, ELidarWorkSkip Reason)
+{
+    ++Session->Work.ScansSkipped;
+    Session->Work.SkipLastReason = Reason;
+}
+
 // ============================================================================
 // Point cloud format definitions
 // ============================================================================
@@ -734,6 +758,40 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
 }
 
 // ============================================================================
+// Work counters (-lidar-work-counters=1)
+// ============================================================================
+
+void FRGLBackendImpl::EnableWorkCounters(FRGLSessionHandle Handle)
+{
+    if (!Handle)
+    {
+        return;
+    }
+    FRGLSession* Session = static_cast<FRGLSession*>(Handle);
+    if (!Session->bWorkCounters)
+    {
+        Session->bWorkCounters = true;
+        Session->Work = FRGLWorkCounters();
+        Session->CachedMaskedRays = 0;
+    }
+}
+
+bool FRGLBackendImpl::GetWorkCounters(FRGLSessionHandle Handle, FRGLWorkCounters& Out) const
+{
+    if (!Handle)
+    {
+        return false;
+    }
+    const FRGLSession* Session = static_cast<const FRGLSession*>(Handle);
+    if (!Session->bWorkCounters)
+    {
+        return false;
+    }
+    Out = Session->Work;
+    return true;
+}
+
+// ============================================================================
 // SetSelfCutout
 // ============================================================================
 
@@ -1100,6 +1158,10 @@ FRGLTickResult FRGLBackendImpl::Tick(
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
     if (!Session->AllNodesValid())
     {
+        if (Session->bWorkCounters)
+        {
+            RglWorkSkip(Session, ELidarWorkSkip::InvalidNodes);
+        }
         return Result;
     }
 
@@ -1145,15 +1207,24 @@ FRGLTickResult FRGLBackendImpl::Tick(
         const int32 TotalRays = GenerateRayPattern(Session, EffectiveDelta, InOutHorizontalAngle);
         if (TotalRays <= 0)
         {
+            if (Session->bWorkCounters)
+            {
+                RglWorkSkip(Session, ELidarWorkSkip::NoRays);
+            }
             return Result;
         }
 
-        RGL_CHECK(rgl_node_rays_from_mat3x4f(
+        // The statuses are kept for the work counters; the calls and their error lines are RGL_CHECK's.
+        rgl_status_t RaysStatus = RGL_SUCCESS;
+        rgl_status_t RingStatus = RGL_SUCCESS;
+        rgl_status_t RangeStatus = RGL_SUCCESS;
+        rgl_status_t MaskStatus = RGL_SUCCESS;
+        RGL_CHECK_STATUS(RaysStatus, rgl_node_rays_from_mat3x4f(
             &Session->UseRaysNode,
             Session->RayTransforms.GetData(),
             TotalRays));
 
-        RGL_CHECK(rgl_node_rays_set_ring_ids(
+        RGL_CHECK_STATUS(RingStatus, rgl_node_rays_set_ring_ids(
             &Session->SetRingIdsNode,
             Session->RingIds.GetData(),
             TotalRays));
@@ -1161,19 +1232,44 @@ FRGLTickResult FRGLBackendImpl::Tick(
         // Update per-ray ranges if periodic range pattern is active
         if (Session->RayRanges.Num() == TotalRays)
         {
-            RGL_CHECK(rgl_node_rays_set_range(
+            RGL_CHECK_STATUS(RangeStatus, rgl_node_rays_set_range(
                 &Session->SetRangeNode,
                 Session->RayRanges.GetData(),
                 TotalRays));
         }
 
         // Apply ray mask
-        if (Session->RayMask.Num() == TotalRays)
+        const bool bMask = (Session->RayMask.Num() == TotalRays);
+        if (bMask)
         {
-            RGL_CHECK(rgl_node_raytrace_configure_mask(
+            RGL_CHECK_STATUS(MaskStatus, rgl_node_raytrace_configure_mask(
                 Session->RaytraceNode,
                 Session->RayMask.GetData(),
                 TotalRays));
+        }
+
+        // Work counters: the outcome of this setup holds for the whole pattern (the pattern is cached below even
+        // when a step failed, so a failure is never retried).
+        if (Session->bWorkCounters)
+        {
+            const bool bRaysOk = RaysStatus == RGL_SUCCESS && RingStatus == RGL_SUCCESS && RangeStatus == RGL_SUCCESS;
+            Session->Work.RaySetup = bRaysOk ? ERGLSetupState::Ok : ERGLSetupState::Failed;
+            Session->Work.RaySetupFailures += bRaysOk ? 0u : 1u;
+            Session->CachedMaskedRays = 0;
+            if (bMask)
+            {
+                Session->Work.MaskSetup = (MaskStatus == RGL_SUCCESS) ? ERGLSetupState::Ok : ERGLSetupState::Failed;
+                Session->Work.MaskSetupFailures += (MaskStatus == RGL_SUCCESS) ? 0u : 1u;
+                for (const int8 M : Session->RayMask)
+                {
+                    Session->CachedMaskedRays += (M == 0) ? 1 : 0;
+                }
+            }
+            else
+            {
+                Session->Work.MaskSetup = ERGLSetupState::None;
+            }
+            Session->Work.RaysPerScan = TotalRays;
         }
 
         Session->CachedTotalRays = TotalRays;
@@ -1182,6 +1278,10 @@ FRGLTickResult FRGLBackendImpl::Tick(
 
     if (Session->CachedTotalRays <= 0)
     {
+        if (Session->bWorkCounters)
+        {
+            RglWorkSkip(Session, ELidarWorkSkip::NoRays);
+        }
         return Result;
     }
 
@@ -1189,6 +1289,10 @@ FRGLTickResult FRGLBackendImpl::Tick(
     const FVector Scale = SensorWorldTransform.GetScale3D();
     if (FMath::IsNearlyZero(Scale.X) || FMath::IsNearlyZero(Scale.Y) || FMath::IsNearlyZero(Scale.Z))
     {
+        if (Session->bWorkCounters)
+        {
+            RglWorkSkip(Session, ELidarWorkSkip::ZeroScale);
+        }
         return Result;
     }
 
@@ -1209,7 +1313,30 @@ FRGLTickResult FRGLBackendImpl::Tick(
         rgl_get_last_error_string(&_err);
         RGLLog::Info("[RGL] rgl_graph_run failed:",
                      _err ? _err : "unknown");
+        if (Session->bWorkCounters)
+        {
+            ++Session->Work.ScansFailed;
+        }
         return Result;
+    }
+
+    // Work counters: the run was accepted (not a GPU completion). Rays count only while the pattern's setup succeeded.
+    if (Session->bWorkCounters)
+    {
+        FRGLWorkCounters& W = Session->Work;
+        ++W.ScansOk;
+        if (W.RaySetup == ERGLSetupState::Ok)
+        {
+            W.RaysAttempted += static_cast<uint64>(Session->CachedTotalRays);
+        }
+        else
+        {
+            ++W.ScansOkRaysUnknown;
+        }
+        if (W.MaskSetup == ERGLSetupState::Ok)
+        {
+            W.RaysMasked += static_cast<uint64>(Session->CachedMaskedRays);
+        }
     }
 
     // 6. Collect results only if caller needs them
@@ -1275,6 +1402,11 @@ void FRGLBackendImpl::CollectResults(FRGLSession* Session, const FTransform& Sen
 
     if (Status != RGL_SUCCESS || PointCount <= 0)
     {
+        // Work counters: a read-back with no point is a success, not a failure.
+        if (Session->bWorkCounters)
+        {
+            ++(Status == RGL_SUCCESS ? Session->Work.ReadbackOk : Session->Work.ReadbackFailed);
+        }
         OutResult.TotalHits = 0;
         return;
     }
@@ -1305,8 +1437,16 @@ void FRGLBackendImpl::CollectResults(FRGLSession* Session, const FTransform& Sen
     if (S1 != RGL_SUCCESS || S2 != RGL_SUCCESS || S3 != RGL_SUCCESS)
     {
         UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl: Failed to read RGL results"));
+        if (Session->bWorkCounters)
+        {
+            ++Session->Work.ReadbackFailed;
+        }
         OutResult.TotalHits = 0;
         return;
+    }
+    if (Session->bWorkCounters)
+    {
+        ++Session->Work.ReadbackOk;
     }
 
     // [DEBUG] Print first 5 collects

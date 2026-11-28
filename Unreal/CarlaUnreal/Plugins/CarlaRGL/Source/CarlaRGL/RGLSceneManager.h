@@ -331,6 +331,35 @@ public:
     static FString GetHitDumpDir();
     static int32 GetHitDumpEvery();
 
+    // ---- Memory telemetry (rgl.Telemetry.Memory / -rgl-memory-telemetry=1; README_RGL "rgl_memory") ----
+
+    /// The process-wide switch (set by ApplySceneSwitches only; the test seam outside Shipping). Off: every recording
+    /// and emit point reads this bool and does nothing else (no map is filled or allocated).
+    static bool IsMemoryTelemetryEnabled();
+
+    /// One rgl_memory line (Phase = post_sync, pre_last_unregister or post_last_unregister): the scene's entities, the
+    /// unique mesh upload volume split by mobility and by regular / ISM, the skeletal and cutout meshes, the cumulative
+    /// upload / destroy counts. Read-only: walks the containers, calls no rgl_* function and changes nothing.
+    void EmitMemoryTelemetry(const TCHAR* Phase) const;
+
+#if !UE_BUILD_SHIPPING
+    /// rgl_memory / rgl_memory_unregister_miss lines printed by this instance.
+    mutable TArray<FString> MemoryLines_ForTest;
+    /// Switches the telemetry for the tests (what -rgl-memory-telemetry= does for the process).
+    static void SetMemoryTelemetry_ForTest(bool bOn);
+    /// Sizes of the telemetry-only maps, summed over the six of them: Num(), and the bytes GetAllocatedSize() reports beyond
+    /// a default-constructed (empty) map of the same type (an empty TMap reports its bit array's inline capacity).
+    void GetMemoryTelemetryMapSizes_ForTest(int32& OutNum, SIZE_T& OutAllocated) const;
+    int32 GetCutoutGeomCount_ForTest() const { return CutoutGeom.Num(); }
+    /// The recorded geometry of a static mesh (false = none recorded).
+    bool GetStaticMeshGeom_ForTest(const UStaticMesh* Mesh, int32& OutVertices, int32& OutTriangles) const;
+    /// Moves the recorded upload serial of Component's entity away from its mesh's (an entity_serial_mismatch).
+    void CorruptEntityUploadSerial_ForTest(const UStaticMeshComponent* Component);
+    /// Records a skeletal ranking for the current sync serial, as SyncSkeletalCandidates does (Ranked given directly).
+    void RecordSkeletalRank_ForTest(int32 Eligible, int32 Retained, int32 Ranked, int32 Cap, int32 EvictedOverBudget);
+    int32 GetPendingCreateCount_ForTest() const { return PendingCreates.Num(); }
+#endif
+
 #if !UE_BUILD_SHIPPING
     struct FSceneCounts
     {
@@ -629,6 +658,7 @@ private:
     TSet<FSkeletalSkipKey>                             SkeletalSkipped;
     bool                                               bSkeletalApiAvailable = false;
 
+    /// Logs a failed destroy; returns Status == RGL_SUCCESS (the memory telemetry counts the outcome).
     static void RglDestroyChecked(rgl_status_t Status, const TCHAR* Api);
     bool  SkeletalEnabled() const;
     bool  ShouldRegisterSkeletalComponent(USkeletalMeshComponent* Comp, bool& bOutOfRange, bool& bRetryLater, FString& OutReason) const;
@@ -1062,6 +1092,85 @@ private:
     bool WpRemoveInstance(UInstancedStaticMeshComponent* Comp, int32 Instance);
     /// Totals for the sync line: entities of every kind (regular + ISM instances + live skeletal), non-Static ones.
     void CountSceneEntities(int32& OutTotal, int32& OutNonStatic) const;
+
+    // ---- Memory telemetry (rgl.Telemetry.Memory). Filled only while it is on; off, these stay empty and unallocated ----
+    /// What one RGL mesh upload put on the device (logical upload volume: no BVH, context or buffers). Handle +
+    /// UploadSerial identify a unique mesh (a re-upload under the same key gets a new serial).
+    struct FRGLMeshGeom
+    {
+        const void* Handle = nullptr;
+        uint64 UploadSerial = 0;
+        int32 Vertices = 0;
+        int32 Triangles = 0;
+        int64 WeightBytes = 0;     // skeletal: bone weights uploaded with the mesh
+        int64 RestposeBytes = 0;   // skeletal: rest poses uploaded with the mesh
+    };
+    TMap<FObjectKey, FRGLMeshGeom> StaticMeshGeom;                    // MeshCache's meshes
+    TMap<FSkeletalMeshKey, FRGLMeshGeom> SkeletalMeshGeom;            // SkeletalMeshCache's meshes
+    TMap<const void*, FRGLMeshGeom> CutoutGeom;                       // key: the cutout mesh handle (Info.CutoutMesh)
+    /// The upload serial of the mesh each entity was built on, recorded when the entity entered the scene (regular
+    /// static, ISM group, shared-path skeletal; cutout entities own their mesh and are not recorded).
+    TMap<UStaticMeshComponent*, uint64> EntityUploadSerial;
+    TMap<UInstancedStaticMeshComponent*, uint64> IsmEntityUploadSerial;
+    TMap<USkeletalMeshComponent*, uint64> SkeletalEntityUploadSerial;
+    uint64 MeshUploadSerial = 0;
+    /// Cumulative since the telemetry came on (static cache, shared skeletal cache and cutout meshes; not the
+    /// destructor's bulk destroy, not the ground plane, not a half-built mesh destroyed on its own upload failure).
+    struct FMemoryTotals
+    {
+        uint64 UploadsOk = 0;
+        uint64 UploadBytes = 0;
+        uint64 UploadFailed = 0;
+        uint64 DestroyOk = 0;
+        uint64 DestroyFailed = 0;
+        uint64 DestroyedBytes = 0;
+        uint64 DestroyedGeomUnknown = 0;
+        uint64 IdleDestroyed = 0;
+        uint64 SkeletalCutoutBuildFailed = 0;
+    };
+    FMemoryTotals MemTotals;
+    /// The skeletal ranking of one SyncSkeletalCandidates, kept with the sync serial it belongs to.
+    struct FSkeletalRankStats
+    {
+        bool bValid = false;
+        uint64 SyncSerial = 0;
+        int32 Eligible = 0;
+        int32 Retained = 0;
+        int32 Ranked = 0;
+        int32 Cap = 0;
+        int32 OutOfRank = 0;           // max(0, Ranked - Cap): ranked out, registered or not
+        int32 EvictedOverBudget = 0;   // of those, the registered ones unregistered for it
+        int32 RegisterFailed = 0;      // in budget, RegisterSkeletalComponent returned false
+        int32 PermSkipped = 0;         // of those, permanently skipped now
+        int32 RangeSkipped = 0;
+        int32 RetryLater = 0;
+        int32 Added = 0;
+    };
+    FSkeletalRankStats SkeletalRank;
+
+    /// B(mesh) = 12 x vertices + 12 x triangles (rgl_vec3f vertices, rgl_vec3i triangles).
+    static uint64 MeshUploadBytes(const FRGLMeshGeom& G);
+    /// One destroy of a counted mesh (G = its geometry, nullptr = unknown).
+    void CountMeshDestroy(bool bOk, const FRGLMeshGeom* G);
+    /// The telemetry's own destroy paths (called only while it is on; the off path keeps the original calls): the same
+    /// RGL call and error line as the off path, plus the count. Mesh == nullptr: nothing to destroy, nothing counted.
+    /// DestroyMeshCounted: RglDestroyChecked's warning; DestroyStaticMeshCounted: bChecked selects it (ReleaseMeshReference
+    /// destroys without a log line), and the static mesh's recorded geometry is dropped.
+    void DestroyMeshCounted(rgl_mesh_t Mesh, const FRGLMeshGeom* G);
+    void DestroyStaticMeshCounted(rgl_mesh_t Mesh, const FObjectKey& Key, bool bChecked);
+    void RecordSkeletalRank(int32 Eligible, int32 Retained, int32 Ranked, int32 Cap, int32 EvictedOverBudget,
+                            int32 RegisterFailed, int32 PermSkipped, int32 RangeSkipped, int32 RetryLater, int32 Added);
+    /// Drops the entity serials of entities no longer in the scene's maps (the one non-const step, before post_sync).
+    void PruneMemoryTelemetry();
+    /// UpdateStep after the sync's lines: PruneMemoryTelemetry, then the post_sync line.
+    void MemoryTelemetryPostSync();
+    /// rgl_memory_unregister_miss: UnregisterSensor of a sensor this manager does not know.
+    void EmitMemoryUnregisterMiss(const void* SensorId) const;
+    /// "frame=<CARLA frame> t=<episode s|unavailable> scene_t=<last Update's s|unavailable>", all read now; the reasons
+    /// of the unavailable ones are appended to OutReasons (printed at the line's end).
+    FString MemoryStamp(FString& OutReasons) const;
+    /// Prints a telemetry line (EmitSceneLine) and keeps it for the tests.
+    void EmitMemoryLine(const FString& Line) const;
 
     // ---- Static singleton storage ----
     static TMap<UWorld*, FRGLSceneManager*> Instances;

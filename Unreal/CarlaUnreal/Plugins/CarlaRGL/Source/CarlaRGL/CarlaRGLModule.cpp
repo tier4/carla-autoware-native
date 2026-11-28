@@ -2,6 +2,7 @@
 #include "RGLDynLoader.h"
 #include "Carla/RGL/IRGLBackend.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
 
 DEFINE_LOG_CATEGORY(LogCarlaRGL);
 
@@ -31,6 +32,14 @@ static FString GetCarlaRGLBinDir()
 
 void FCarlaRGLModule::StartupModule()
 {
+    // Texture pressure telemetry first: before the WITH_RGL block and its early return when RGL fails to load, so the
+    // ray_cast backend gets it too. Off (the default) registers nothing.
+    {
+        int32 TextureEvery = 40;
+        const bool bTexture = FTexturePressureTelemetry::ReadSwitch(FCommandLine::Get(), TextureEvery);
+        TexturePressure.Start(bTexture, TextureEvery);
+    }
+
 #ifdef WITH_RGL
     FString BinDir = GetCarlaRGLBinDir();
 
@@ -93,6 +102,7 @@ void FCarlaRGLModule::StartupModule()
 
 void FCarlaRGLModule::ShutdownModule()
 {
+    TexturePressure.Stop();
 #ifdef WITH_RGL
     if (WorldCleanupHandle.IsValid())
     {

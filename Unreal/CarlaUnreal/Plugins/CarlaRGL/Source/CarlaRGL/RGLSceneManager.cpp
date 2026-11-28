@@ -8,7 +8,9 @@
 #include "CarlaRGLModule.h"
 #include "RGLSkeletalMeshExtractor.h"
 #include "RGLDynLoader.h"
+#include "Carla/Sensor/LidarWorkCounters.h"   // LidarWorkCounters::CarlaFrame (the rgl_memory line's frame=)
 
+#include <type_traits>   // std::decay_t (GetMemoryTelemetryMapSizes_ForTest)
 #include <cstdio>   // Shipping breadcrumbs: NO_LOGGING compiles UE_LOG out (precedent: RGLDynLoader.cpp)
 
 #include <util/ue-header-guard-begin.h>
@@ -190,6 +192,15 @@ static TAutoConsoleVariable<FString> CVarRGLDebugHitDumpDir(TEXT("rgl.Debug.HitD
     ECVF_Default);
 static TAutoConsoleVariable<int32> CVarRGLDebugHitDumpEvery(TEXT("rgl.Debug.HitDumpEvery"), 10,
     TEXT("Debug: with rgl.Debug.HitDumpDir set, dump each sensor's first scan and then every N-th one."), ECVF_Default);
+
+// ---- Memory telemetry (rgl_memory lines) ----
+// Off by default. The CVar records the switch; the process-wide bool below is what every recording and emit point reads,
+// so that the off path costs one bool read. ApplySceneSwitches is the only writer (outside Shipping, the test seam too).
+static TAutoConsoleVariable<int32> CVarRGLTelemetryMemory(TEXT("rgl.Telemetry.Memory"), 0,
+    TEXT("Memory telemetry: 1 = an rgl_memory line after each static sync line and around the last sensor's unregister "
+         "(the scene's entities and the unique mesh upload volume). Read at start-up from -rgl-memory-telemetry=1; "
+         "changing the CVar later has no effect. 0 = off (default)."), ECVF_Default);
+static bool GRglMemTelemetry = false;
 
 // Scene telemetry: one grep-friendly key=value line. RGLLog::Info is compiled out in Shipping (RGLLog.h),
 // and the packaged Shipping server is what the E2E runs, so Shipping prints the same line to stderr
@@ -433,6 +444,12 @@ void FRGLSceneManager::ApplySceneSwitches(const TCHAR* CommandLine, EConsoleVari
     if (FParse::Value(CommandLine, TEXT("-rgl-scene-movable-entity-budget-ms="), F))
     {
         CVarRGLSceneMovableEntityBudgetMs->Set(F, SetBy);
+    }
+    // Memory telemetry: not a scene knob, so not in FSceneKnobs and not on the rgl_scene_config line.
+    if (FParse::Value(CommandLine, TEXT("-rgl-memory-telemetry="), I))
+    {
+        CVarRGLTelemetryMemory->Set(I, SetBy);
+        GRglMemTelemetry = (CVarRGLTelemetryMemory.GetValueOnGameThread() != 0);
     }
 }
 
@@ -888,6 +905,11 @@ void FRGLSceneManager::UpdateStep(UWorld* World, double SimulationTime)
                 LastSensorLines_ForTest.Add(SensorLine);
 #endif
             }
+        }
+        // Memory telemetry: after the sync and sensor lines (outside elapsed_ms), before the since-line counters reset.
+        if (GRglMemTelemetry)
+        {
+            MemoryTelemetryPostSync();
         }
         WpCheckN = 0;
         WpCheckInstances = 0;
@@ -1595,12 +1617,20 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
         ++GRGLExtractFailed;
 #endif
         RememberMeshFailure(StaticMesh);
+        if (GRglMemTelemetry)
+        {
+            ++MemTotals.UploadFailed;
+        }
         return nullptr;
     }
 
     if (Vertices.Num() == 0 || Indices.Num() == 0)
     {
         RememberMeshFailure(StaticMesh);
+        if (GRglMemTelemetry)
+        {
+            ++MemTotals.UploadFailed;
+        }
         return nullptr;
     }
 
@@ -1655,6 +1685,10 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
                Vertices.Num(), Indices.Num(),
                ErrMsg ? *FString(UTF8_TO_TCHAR(ErrMsg)) : TEXT("unknown"));
         RememberMeshFailure(StaticMesh);
+        if (GRglMemTelemetry)
+        {
+            ++MemTotals.UploadFailed;
+        }
         return nullptr;
     }
 
@@ -1662,6 +1696,16 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
     const FObjectKey MeshKey(StaticMesh);
     MeshCache.Add(MeshKey).Mesh = RGLMesh;
     FailedMeshRetrySync.Remove(MeshKey);
+    if (GRglMemTelemetry)
+    {
+        FRGLMeshGeom& G = StaticMeshGeom.Add(MeshKey);
+        G.Handle = RGLMesh;
+        G.UploadSerial = ++MeshUploadSerial;
+        G.Vertices = Vertices.Num();
+        G.Triangles = Indices.Num();   // one rgl_vec3i = one triangle (3 indices)
+        ++MemTotals.UploadsOk;
+        MemTotals.UploadBytes += MeshUploadBytes(G);
+    }
 #if !UE_BUILD_SHIPPING
     ++MeshUploads_ForTest;
 #endif
@@ -1704,13 +1748,18 @@ void FRGLSceneManager::DestroyIdleMeshAt(int32 LruIndex)
     }
     if (FCachedMesh* Cached = MeshCache.Find(Key))
     {
-        if (Cached->Mesh)
+        if (GRglMemTelemetry)
+        {
+            DestroyStaticMeshCounted(Cached->Mesh, Key, /*bChecked=*/true);
+        }
+        else if (Cached->Mesh)
         {
             RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Cached->Mesh)), TEXT("rgl_mesh_destroy"));
         }
         MeshCache.Remove(Key);
     }
     ++IdleDestroyedSinceLog;
+    if (GRglMemTelemetry) ++MemTotals.IdleDestroyed;
 }
 
 void FRGLSceneManager::TrimIdleMeshes(int32 MaxIdle)
@@ -1788,7 +1837,11 @@ void FRGLSceneManager::ReleaseMeshReference(const FObjectKey& MeshKey, int32 Cou
         return;
     }
 
-    if (Cached->Mesh)
+    if (GRglMemTelemetry)
+    {
+        DestroyStaticMeshCounted(Cached->Mesh, MeshKey, /*bChecked=*/false);   // no log, as on the off path
+    }
+    else if (Cached->Mesh)
     {
         RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Cached->Mesh));
     }
@@ -2117,6 +2170,18 @@ bool FRGLSceneManager::RegisterComponent(UStaticMeshComponent* Component)
     Info.bTransformInitialized = true;
     Info.LastTransform = WorldTransform;
     EntityMap.Add(Component, Info);
+    // Memory telemetry: the upload serial of the mesh this entity was built on (none recorded = no geometry known).
+    if (GRglMemTelemetry)
+    {
+        if (const FRGLMeshGeom* G = StaticMeshGeom.Find(MeshKey))
+        {
+            EntityUploadSerial.Add(Component, G->UploadSerial);
+        }
+        else
+        {
+            EntityUploadSerial.Remove(Component);
+        }
+    }
 
     return true;
 }
@@ -2242,6 +2307,17 @@ bool FRGLSceneManager::RegisterISMComponent(UInstancedStaticMeshComponent* Compo
     ISMCEntityMap.Add(Component, MoveTemp(Group));
     AddMeshReference(MeshKey, SuccessCount);
     ReleaseMeshReference(MeshKey); // Drop the temporary upload reference.
+    if (GRglMemTelemetry)
+    {
+        if (const FRGLMeshGeom* G = StaticMeshGeom.Find(MeshKey))
+        {
+            IsmEntityUploadSerial.Add(Component, G->UploadSerial);
+        }
+        else
+        {
+            IsmEntityUploadSerial.Remove(Component);
+        }
+    }
 
     RGLLog::Info("RGLSceneManager: Registered ISMC '",
                  TCHAR_TO_UTF8(*Component->GetName()),
@@ -3679,6 +3755,17 @@ bool FRGLSceneManager::WpAddInstance(UInstancedStaticMeshComponent* Comp, int32 
         NewGroup.OriginalInstanceCount = NumInstances;
         NewGroup.RegisteredMask.Init(false, NumInstances);
         Group = &ISMCEntityMap.Add(Comp, MoveTemp(NewGroup));
+        if (GRglMemTelemetry)
+        {
+            if (const FRGLMeshGeom* G = StaticMeshGeom.Find(MeshKey))
+            {
+                IsmEntityUploadSerial.Add(Comp, G->UploadSerial);
+            }
+            else
+            {
+                IsmEntityUploadSerial.Remove(Comp);
+            }
+        }
     }
     Group->Entities.Add(Entity);
     Group->InstanceIndices.Add(Instance);
@@ -4054,9 +4141,29 @@ void FRGLSceneManager::RglDestroyChecked(rgl_status_t Status, const TCHAR* Api)
 
 void FRGLSceneManager::UnregisterSensor(const void* SensorId)
 {
+    // Memory telemetry: the scene just before and just after the last sensor leaves (teardown included), or one
+    // line saying this manager does not know the sensor (e.g. it was destroyed and GetInstance made an empty one).
+    bool bLast = false;
+    if (GRglMemTelemetry)
+    {
+        const bool bKnown = RegisteredSensors.Contains(SensorId);
+        bLast = bKnown && RegisteredSensors.Num() == 1;
+        if (bLast)
+        {
+            EmitMemoryTelemetry(TEXT("pre_last_unregister"));
+        }
+        else if (!bKnown)
+        {
+            EmitMemoryUnregisterMiss(SensorId);
+        }
+    }
     RegisteredSensors.Remove(SensorId);
     // Update() only runs from sensor ticks; with no sensor left nothing would restore tick policies or free entities.
     if (RegisteredSensors.Num() == 0 && SkeletalEntityMap.Num() > 0) TeardownSkeletal();
+    if (bLast)
+    {
+        EmitMemoryTelemetry(TEXT("post_last_unregister"));
+    }
 }
 
 bool FRGLSceneManager::SkeletalEnabled() const
@@ -4125,10 +4232,22 @@ rgl_mesh_t FRGLSceneManager::GetOrUploadSkeletalMesh(USkeletalMesh* Mesh, int32&
     if (Data.LODIndex != LOD) { OutReason = FString::Printf(TEXT("LOD mismatch: SelectReadableLOD=%d ExtractSkeletalMesh=%d"), LOD, Data.LODIndex); return nullptr; }
     OutRawBoneNum = Data.RawBoneNum;
     rgl_mesh_t M = nullptr;
-    if (RGL_PROBED("rgl_mesh_create", rgl_mesh_create(&M, Data.Vertices.GetData(), Data.Vertices.Num(), Data.Indices.GetData(), Data.Indices.Num())) != RGL_SUCCESS || !M) { OutReason = TEXT("rgl_mesh_create failed"); return nullptr; }
-    if (rgl_mesh_set_bone_weights(M, Data.Weights.GetData(), Data.Weights.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_bone_weights failed"); return nullptr; }
-    if (rgl_mesh_set_restposes(M, Data.RestposesInv.GetData(), Data.RestposesInv.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_restposes failed"); return nullptr; }
+    if (RGL_PROBED("rgl_mesh_create", rgl_mesh_create(&M, Data.Vertices.GetData(), Data.Vertices.Num(), Data.Indices.GetData(), Data.Indices.Num())) != RGL_SUCCESS || !M) { if (GRglMemTelemetry) ++MemTotals.UploadFailed; OutReason = TEXT("rgl_mesh_create failed"); return nullptr; }
+    if (rgl_mesh_set_bone_weights(M, Data.Weights.GetData(), Data.Weights.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); if (GRglMemTelemetry) ++MemTotals.UploadFailed; OutReason = TEXT("rgl_mesh_set_bone_weights failed"); return nullptr; }
+    if (rgl_mesh_set_restposes(M, Data.RestposesInv.GetData(), Data.RestposesInv.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); if (GRglMemTelemetry) ++MemTotals.UploadFailed; OutReason = TEXT("rgl_mesh_set_restposes failed"); return nullptr; }
     SkeletalMeshCache.Add(Key, M);
+    if (GRglMemTelemetry)
+    {
+        FRGLMeshGeom& G = SkeletalMeshGeom.Add(Key);
+        G.Handle = M;
+        G.UploadSerial = ++MeshUploadSerial;
+        G.Vertices = Data.Vertices.Num();
+        G.Triangles = Data.Indices.Num();
+        G.WeightBytes = static_cast<int64>(Data.Weights.Num()) * static_cast<int64>(sizeof(rgl_bone_weights_t));
+        G.RestposeBytes = static_cast<int64>(Data.RestposesInv.Num()) * static_cast<int64>(sizeof(rgl_mat3x4f));
+        ++MemTotals.UploadsOk;
+        MemTotals.UploadBytes += MeshUploadBytes(G);
+    }
     UE_LOG(LogCarlaRGL, Log, TEXT("RGLSceneManager[skeletal] uploaded %s LOD=%d verts=%d tris=%d rawBones=%d"), *Mesh->GetName(), Data.LODIndex, Data.Vertices.Num(), Data.Indices.Num(), Data.RawBoneNum);
     // Shipping has NO_LOGGING, so the line above vanishes there. One stderr breadcrumb per process
     // is enough to tell an operator that the skeletal path is actually live in a packaged server.
@@ -4147,7 +4266,19 @@ void FRGLSceneManager::ReleaseSkeletalMeshReference(const FSkeletalMeshKey& Key)
     int32* Count = SkeletalMeshRefCounts.Find(Key); if (!Count) return;
     if (--(*Count) <= 0)
     {
+        if (GRglMemTelemetry)
+        {
+            if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key))
+            {
+                DestroyMeshCounted(*M, SkeletalMeshGeom.Find(Key));
+                SkeletalMeshCache.Remove(Key);
+            }
+            SkeletalMeshGeom.Remove(Key);
+        }
+        else
+        {
         if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key)) { if (*M) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(*M)), TEXT("rgl_mesh_destroy")); SkeletalMeshCache.Remove(Key); }
+        }
         SkeletalMeshRefCounts.Remove(Key);
     }
 }
@@ -4197,6 +4328,11 @@ bool FRGLSceneManager::RegisterSkeletalComponent(USkeletalMeshComponent* Comp)
     ApplyTickPolicy(Comp, Info, CVarRGLSkeletalAlwaysTickPose.GetValueOnGameThread() != 0);
     SkeletalMeshRefCounts.FindOrAdd(FSkeletalMeshKey{ Mesh, LOD })++;
     SkeletalEntityMap.Add(Comp, MoveTemp(Info));   // Entity stays nullptr until the first valid pose (spec §4.3/§4.5)
+    if (GRglMemTelemetry)
+    {
+        if (const FRGLMeshGeom* G = SkeletalMeshGeom.Find(FSkeletalMeshKey{ Mesh, LOD })) SkeletalEntityUploadSerial.Add(Comp, G->UploadSerial);
+        else SkeletalEntityUploadSerial.Remove(Comp);
+    }
     return true;
 }
 
@@ -4220,7 +4356,15 @@ void FRGLSceneManager::TeardownSkeletal()
 {
     TArray<USkeletalMeshComponent*> Keys; SkeletalEntityMap.GetKeys(Keys);
     for (USkeletalMeshComponent* K : Keys) UnregisterSkeletalComponent(K);
+    if (GRglMemTelemetry)
+    {
+        for (auto& P : SkeletalMeshCache) DestroyMeshCounted(P.Value, SkeletalMeshGeom.Find(P.Key));
+        SkeletalMeshGeom.Empty();
+    }
+    else
+    {
     for (auto& P : SkeletalMeshCache) if (P.Value) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(P.Value)), TEXT("rgl_mesh_destroy"));
+    }
     SkeletalMeshCache.Empty(); SkeletalMeshRefCounts.Empty();
     SkeletalSkipped.Empty(); SkeletalWarned.Empty();
 }
@@ -4338,6 +4482,7 @@ void FRGLSceneManager::SyncSkeletalCandidates(const TArray<USkeletalMeshComponen
     // 3) Budget over the UNION of eligible candidates and hysteresis-retained registrations,
     //    nearest first. Everything past MaxEntities is unregistered FIRST (so MaxEntities=0 really
     //    empties the set), then the in-budget newcomers are registered.
+    const int32 EligibleNum = GRglMemTelemetry ? Eligible.Num() : 0;   // memory telemetry only: before the move
     TArray<FCand> Ranked = MoveTemp(Eligible);
     Ranked.Append(Retained);
     Ranked.Sort([](const FCand& A, const FCand& B) { return A.DistSq < B.DistSq; });
@@ -4346,10 +4491,24 @@ void FRGLSceneManager::SyncSkeletalCandidates(const TArray<USkeletalMeshComponen
         if (SkeletalEntityMap.Contains(Ranked[i].Comp)) OverBudget.Add(Ranked[i].Comp);
     for (USkeletalMeshComponent* K : OverBudget) UnregisterSkeletalComponent(K);
     int32 Added = 0;
+    int32 RegisterFailed = 0;
+    int32 PermSkipped = 0;
     for (int32 i = 0, N = FMath::Min(MaxEntities, Ranked.Num()); i < N; ++i)
     {
         USkeletalMeshComponent* C = Ranked[i].Comp;
         if (!SkeletalEntityMap.Contains(C) && RegisterSkeletalComponent(C)) ++Added;
+        else if (GRglMemTelemetry && !SkeletalEntityMap.Contains(C))
+        {
+            // In budget but not registered; a permanent skip was decided by this very attempt (a pair skipped
+            // before is disqualified in step 1 and never ranked).
+            ++RegisterFailed;
+            if (IsValid(C) && SkeletalSkipped.Contains(FSkeletalSkipKey(FObjectKey(C), FObjectKey(C->GetSkeletalMeshAsset())))) ++PermSkipped;
+        }
+    }
+    if (GRglMemTelemetry)
+    {
+        RecordSkeletalRank(EligibleNum, Retained.Num(), Ranked.Num(), MaxEntities, OverBudget.Num(), RegisterFailed, PermSkipped,
+                           RangeSkipped, RetryLater, Added);
     }
     if (Added || ToRemove.Num() || OverBudget.Num())
         RGLLog::Info("RGLSceneManager[skeletal]: registered=", SkeletalEntityMap.Num(), " cachedMeshes=", SkeletalMeshCache.Num(),
@@ -4455,6 +4614,14 @@ bool FRGLSceneManager::RegisterSkeletalCutoutComponent(USkeletalMeshComponent* C
 void FRGLSceneManager::DestroyCutout(FSkeletalEntityInfo& Info)
 {
     if (Info.Entity) { RglDestroyChecked(RGL_PROBED("rgl_entity_destroy", rgl_entity_destroy(Info.Entity)), TEXT("rgl_entity_destroy")); Info.Entity = nullptr; }   // entity before its mesh
+    if (GRglMemTelemetry && Info.CutoutMesh)
+    {
+        // Memory telemetry: the key is the handle Info holds, so the entry goes even when the component is collected.
+        const void* CutoutKey = Info.CutoutMesh;
+        DestroyMeshCounted(Info.CutoutMesh, CutoutGeom.Find(CutoutKey));
+        CutoutGeom.Remove(CutoutKey);
+        Info.CutoutMesh = nullptr;
+    }
     if (Info.CutoutMesh) { RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Info.CutoutMesh)), TEXT("rgl_mesh_destroy")); Info.CutoutMesh = nullptr; }
     Info.CutoutConfig.Reset();
     Info.CutoutKeptTriangles = 0;
@@ -4471,6 +4638,10 @@ bool FRGLSceneManager::UpdateCutoutEntity(USkeletalMeshComponent* Comp, FSkeleta
         DestroyCutout(Info);
         if (!BuildCutoutMesh(Comp, Info, Config))
         {
+            if (GRglMemTelemetry)
+            {
+                ++MemTotals.SkeletalCutoutBuildFailed;   // at pose time, not a registration failure
+            }
             DestroyCutout(Info);
             return false;
         }
@@ -4554,12 +4725,26 @@ bool FRGLSceneManager::BuildCutoutMesh(USkeletalMeshComponent* Comp, FSkeletalEn
         {
             const char* Err = nullptr; rgl_get_last_error_string(&Err);
             if (M) RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy"));
+            if (GRglMemTelemetry) ++MemTotals.UploadFailed;
             WarnSkeletalOnce(Comp, Info.SkeletalMesh, FString::Printf(TEXT("self cutout: RGL mesh setup failed (%s); pending"),
                                                                      Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("?")));
             return false;
         }
     }
 
+    // Memory telemetry: only a mesh that was built (M == nullptr when every triangle is near a cutout sensor).
+    if (GRglMemTelemetry && M != nullptr)
+    {
+        FRGLMeshGeom& G = CutoutGeom.Add(M);
+        G.Handle = M;
+        G.UploadSerial = ++MeshUploadSerial;
+        G.Vertices = KeptVertices.Num();
+        G.Triangles = Kept;
+        G.WeightBytes = static_cast<int64>(KeptWeights.Num()) * static_cast<int64>(sizeof(rgl_bone_weights_t));
+        G.RestposeBytes = static_cast<int64>(Src->RestposesInv.Num()) * static_cast<int64>(sizeof(rgl_mat3x4f));
+        ++MemTotals.UploadsOk;
+        MemTotals.UploadBytes += MeshUploadBytes(G);
+    }
     Info.CutoutMesh = M;
     Info.CutoutKeptTriangles = Kept;
     Info.CutoutRemovedTriangles = RemovedTotal;
@@ -5382,6 +5567,556 @@ bool FRGLSceneManager::ConsumeRelevantLevelAdds()
     PendingAddedLevels.Reset();
     return bRelevant;
 }
+
+// ============================================================================
+// Memory telemetry (rgl.Telemetry.Memory / -rgl-memory-telemetry=1): the rgl_memory lines
+// ============================================================================
+
+bool FRGLSceneManager::IsMemoryTelemetryEnabled()
+{
+    return GRglMemTelemetry;
+}
+
+uint64 FRGLSceneManager::MeshUploadBytes(const FRGLMeshGeom& G)
+{
+    return 12ull * static_cast<uint64>(FMath::Max(0, G.Vertices)) + 12ull * static_cast<uint64>(FMath::Max(0, G.Triangles));
+}
+
+void FRGLSceneManager::CountMeshDestroy(bool bOk, const FRGLMeshGeom* G)
+{
+    if (!bOk)
+    {
+        ++MemTotals.DestroyFailed;
+        return;
+    }
+    ++MemTotals.DestroyOk;
+    if (G)
+    {
+        MemTotals.DestroyedBytes += MeshUploadBytes(*G);
+    }
+    else
+    {
+        ++MemTotals.DestroyedGeomUnknown;
+    }
+}
+
+void FRGLSceneManager::DestroyMeshCounted(rgl_mesh_t Mesh, const FRGLMeshGeom* G)
+{
+    if (Mesh == nullptr)
+    {
+        return;
+    }
+    const rgl_status_t Status = RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Mesh));
+    RglDestroyChecked(Status, TEXT("rgl_mesh_destroy"));
+    CountMeshDestroy(Status == RGL_SUCCESS, G);
+}
+
+void FRGLSceneManager::DestroyStaticMeshCounted(rgl_mesh_t Mesh, const FObjectKey& Key, bool bChecked)
+{
+    if (Mesh != nullptr)
+    {
+        const rgl_status_t Status = RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Mesh));
+        if (bChecked)
+        {
+            RglDestroyChecked(Status, TEXT("rgl_mesh_destroy"));
+        }
+        CountMeshDestroy(Status == RGL_SUCCESS, StaticMeshGeom.Find(Key));
+    }
+    StaticMeshGeom.Remove(Key);
+}
+
+void FRGLSceneManager::RecordSkeletalRank(int32 Eligible, int32 Retained, int32 Ranked, int32 Cap, int32 EvictedOverBudget,
+                                          int32 RegisterFailed, int32 PermSkipped, int32 RangeSkipped, int32 RetryLater,
+                                          int32 Added)
+{
+    // One set, all from the same SyncSkeletalCandidates, under the serial of the sync that ran it.
+    SkeletalRank.bValid = true;
+    SkeletalRank.SyncSerial = SceneSyncSerial;
+    SkeletalRank.Eligible = Eligible;
+    SkeletalRank.Retained = Retained;
+    SkeletalRank.Ranked = Ranked;
+    SkeletalRank.Cap = Cap;
+    SkeletalRank.OutOfRank = FMath::Max(0, Ranked - Cap);
+    SkeletalRank.EvictedOverBudget = EvictedOverBudget;
+    SkeletalRank.RegisterFailed = RegisterFailed;
+    SkeletalRank.PermSkipped = PermSkipped;
+    SkeletalRank.RangeSkipped = RangeSkipped;
+    SkeletalRank.RetryLater = RetryLater;
+    SkeletalRank.Added = Added;
+}
+
+void FRGLSceneManager::PruneMemoryTelemetry()
+{
+    // The entity serials are recorded when an entity enters the scene and dropped here, in one place, once the entity
+    // has left the scene's maps (no recording point on the removal paths).
+    for (auto It = EntityUploadSerial.CreateIterator(); It; ++It)
+    {
+        if (!EntityMap.Contains(It.Key()))
+        {
+            It.RemoveCurrent();
+        }
+    }
+    for (auto It = IsmEntityUploadSerial.CreateIterator(); It; ++It)
+    {
+        if (!ISMCEntityMap.Contains(It.Key()))
+        {
+            It.RemoveCurrent();
+        }
+    }
+    for (auto It = SkeletalEntityUploadSerial.CreateIterator(); It; ++It)
+    {
+        if (!SkeletalEntityMap.Contains(It.Key()))
+        {
+            It.RemoveCurrent();
+        }
+    }
+}
+
+void FRGLSceneManager::MemoryTelemetryPostSync()
+{
+    PruneMemoryTelemetry();
+    EmitMemoryTelemetry(TEXT("post_sync"));
+}
+
+void FRGLSceneManager::EmitMemoryLine(const FString& Line) const
+{
+    // stderr in every configuration, as lidar_work and texture_pressure (Shipping: what EmitSceneLine does; the editor
+    // and Development builds print the same stream instead of the RGL log, so one grep finds all three switches).
+    fprintf(stderr, "%s\n", TCHAR_TO_UTF8(*Line));
+#if !UE_BUILD_SHIPPING
+    if (MemoryLines_ForTest.Num() >= 4096)
+    {
+        MemoryLines_ForTest.RemoveAt(0, 2048);
+    }
+    MemoryLines_ForTest.Add(Line);
+#endif
+}
+
+FString FRGLSceneManager::MemoryStamp(FString& OutReasons) const
+{
+    // The CARLA frame and the episode time read at the same point (the emit), never the time of the last scene Update
+    // with the frame of now: an unregister between two Updates of a slow lidar would mix two ticks. scene_t is the
+    // scene's own time (that of its last Update), printed apart.
+    const UWorld* World = Cast<UWorld>(OwnerWorldKey.ResolveObjectPtr());
+    double EpisodeT = 0.0;
+    const bool bEpisodeT = LidarWorkCounters::EpisodeSimTime(World, EpisodeT);
+    if (!bEpisodeT)
+    {
+        OutReasons += TEXT(" t_reason=no_episode");
+    }
+    if (!bInitialized)
+    {
+        OutReasons += TEXT(" scene_t_reason=no_update_yet");
+    }
+    return FString::Printf(TEXT("frame=%llu t=%s scene_t=%s"),
+        static_cast<unsigned long long>(LidarWorkCounters::CarlaFrame()),
+        bEpisodeT ? *FString::Printf(TEXT("%.3f"), EpisodeT) : TEXT("unavailable"),
+        bInitialized ? *FString::Printf(TEXT("%.3f"), CurrentSimTime) : TEXT("unavailable"));
+}
+
+void FRGLSceneManager::EmitMemoryUnregisterMiss(const void* /*SensorId*/) const
+{
+    FString Reasons;
+    const FString Stamp = MemoryStamp(Reasons);
+    EmitMemoryLine(FString::Printf(
+        TEXT("rgl_memory_unregister_miss reason=sensor_not_registered manager_initialized=%d sensors=%d %s%s"),
+        bInitialized ? 1 : 0, RegisteredSensors.Num(), *Stamp, *Reasons));
+}
+
+void FRGLSceneManager::EmitMemoryTelemetry(const TCHAR* Phase) const
+{
+    if (!GRglMemTelemetry || Phase == nullptr)
+    {
+        return;
+    }
+    const double StartSeconds = FPlatformTime::Seconds();
+    const bool bSyncPhase = (FCString::Strcmp(Phase, TEXT("post_sync")) == 0);
+
+    // ---- The references of the static scene: one pass over the regular entities and the ISM groups ----
+    enum : uint8 { MobStatic = 1, MobNonStatic = 2, MobUnknown = 4, KindRegular = 1, KindIsm = 2 };
+    struct FMeshRefs
+    {
+        uint8 Mobility = 0;
+        uint8 Kind = 0;
+        int64 Entities = 0;
+        bool bSerialBad = false;   // some entity was built on another upload (or none recorded): not in ref_expanded
+    };
+    TMap<FObjectKey, FMeshRefs> Refs;
+    Refs.Reserve(MeshCache.Num());
+    int32 RegStatic = 0, RegNonStatic = 0, RegUnknown = 0, MobilityChanged = 0;
+    int32 SerialMismatch = 0, SerialUnknown = 0;
+    auto CheckSerial = [this, &SerialMismatch, &SerialUnknown](const uint64* Recorded, const FObjectKey& MeshKey, FMeshRefs& R)
+    {
+        const FRGLMeshGeom* G = StaticMeshGeom.Find(MeshKey);
+        if (!Recorded || !G)
+        {
+            ++SerialUnknown;
+            R.bSerialBad = true;
+        }
+        else if (*Recorded != G->UploadSerial)
+        {
+            ++SerialMismatch;
+            R.bSerialBad = true;
+        }
+    };
+    for (const auto& Pair : EntityMap)
+    {
+        const FEntityInfo& Info = Pair.Value;
+        FMeshRefs& R = Refs.FindOrAdd(Info.MeshKey);
+        R.Kind |= KindRegular;
+        ++R.Entities;
+        if (const UStaticMeshComponent* C = Info.Component.Get())
+        {
+            const bool bStatic = (C->Mobility == EComponentMobility::Static);
+            R.Mobility |= bStatic ? MobStatic : MobNonStatic;
+            ++(bStatic ? RegStatic : RegNonStatic);
+            MobilityChanged += (bStatic != Info.bIsStatic) ? 1 : 0;
+        }
+        else
+        {
+            R.Mobility |= MobUnknown;
+            ++RegUnknown;
+        }
+        CheckSerial(EntityUploadSerial.Find(Pair.Key), Info.MeshKey, R);
+    }
+    int64 IsmInstances = 0, IsmStatic = 0, IsmNonStatic = 0, IsmUnknown = 0;
+    for (const auto& Pair : ISMCEntityMap)
+    {
+        const FISMCEntityGroup& G = Pair.Value;
+        const int32 N = G.Entities.Num();   // instances = entities (IsmEntitiesNotComponents)
+        IsmInstances += N;
+        if (N == 0)
+        {
+            continue;
+        }
+        FMeshRefs& R = Refs.FindOrAdd(G.MeshKey);
+        R.Kind |= KindIsm;
+        R.Entities += N;
+        if (const UInstancedStaticMeshComponent* C = G.Component.Get())
+        {
+            const bool bStatic = (C->Mobility == EComponentMobility::Static);
+            R.Mobility |= bStatic ? MobStatic : MobNonStatic;
+            (bStatic ? IsmStatic : IsmNonStatic) += N;
+        }
+        else
+        {
+            R.Mobility |= MobUnknown;
+            IsmUnknown += N;
+        }
+        CheckSerial(IsmEntityUploadSerial.Find(Pair.Key), G.MeshKey, R);   // one record per group
+    }
+
+    // ---- The static mesh cache: every unique mesh once, (Handle, UploadSerial) checked against the cache ----
+    TSet<FObjectKey> IdleKeys;
+    IdleKeys.Reserve(IdleMeshLru.Num());
+    for (const FObjectKey& K : IdleMeshLru)
+    {
+        IdleKeys.Add(K);
+    }
+    uint64 UniqueV = 0, UniqueT = 0, UniqueBytes = 0;
+    uint64 StaticEx = 0, NonStaticEx = 0, CrossShared = 0, IdleBytes = 0, UnknownBytes = 0;
+    uint64 RegularEx = 0, IsmEx = 0, RegIsmShared = 0, RefExpanded = 0;
+    int32 MeshesLive = 0, MeshesIdle = 0, Unaccounted = 0, GeomUnknown = 0, GeomMismatch = 0;
+    for (const auto& Pair : MeshCache)
+    {
+        const FRGLMeshGeom* G = StaticMeshGeom.Find(Pair.Key);
+        bool bKnown = false;
+        if (!G)
+        {
+            ++GeomUnknown;   // e.g. uploaded before the telemetry came on: left out of the sums, not counted as 0
+        }
+        else if (G->Handle != static_cast<const void*>(Pair.Value.Mesh))
+        {
+            ++GeomMismatch;
+        }
+        else
+        {
+            bKnown = true;
+        }
+        const uint64 B = bKnown ? MeshUploadBytes(*G) : 0;
+        if (bKnown)
+        {
+            UniqueV += static_cast<uint64>(G->Vertices);
+            UniqueT += static_cast<uint64>(G->Triangles);
+            UniqueBytes += B;
+        }
+        const FMeshRefs* R = Refs.Find(Pair.Key);
+        if (R || MeshRefCounts.Contains(Pair.Key))
+        {
+            ++MeshesLive;
+            if (!bKnown)
+            {
+                continue;
+            }
+            // Mobility axis (exclusive): one bucket per mesh.
+            if (!R || (R->Mobility & MobUnknown))
+            {
+                UnknownBytes += B;
+            }
+            else if ((R->Mobility & (MobStatic | MobNonStatic)) == (MobStatic | MobNonStatic))
+            {
+                CrossShared += B;
+            }
+            else if (R->Mobility & MobStatic)
+            {
+                StaticEx += B;
+            }
+            else
+            {
+                NonStaticEx += B;
+            }
+            // Regular / ISM axis (exclusive; idle and unknown are outside it). The two axes are never added up.
+            if (R)
+            {
+                // A lower bound: a mesh whose entities do not all match its upload is left out (bytes_complete=0).
+                RefExpanded += R->bSerialBad ? 0 : B * static_cast<uint64>(R->Entities);
+                if (R->Kind == (KindRegular | KindIsm))
+                {
+                    RegIsmShared += B;
+                }
+                else if (R->Kind & KindRegular)
+                {
+                    RegularEx += B;
+                }
+                else
+                {
+                    IsmEx += B;
+                }
+            }
+        }
+        else if (IdleKeys.Contains(Pair.Key))
+        {
+            ++MeshesIdle;
+            IdleBytes += B;
+        }
+        else
+        {
+            ++Unaccounted;   // neither referenced nor idle: a broken invariant; its bytes go to unknown
+            UnknownBytes += B;
+        }
+    }
+    int32 RefsWithoutCache = 0;
+    for (const auto& Pair : MeshRefCounts)
+    {
+        RefsWithoutCache += MeshCache.Contains(Pair.Key) ? 0 : 1;
+    }
+    const bool bBytesComplete = Unaccounted == 0 && GeomUnknown == 0 && GeomMismatch == 0 && RefsWithoutCache == 0 &&
+                                SerialMismatch == 0 && SerialUnknown == 0;
+
+    // ---- Skeletal: the registered components, then the real shared cache (not the telemetry map) ----
+    bool bApi = bSkeletalApiAvailable;
+#if !UE_BUILD_SHIPPING
+    if (CVarRGLSkeletalDebugForceApiUnavailable.GetValueOnGameThread() != 0) bApi = false;
+#endif
+    const bool bSkeletalOn = SkeletalEnabled();
+    const TCHAR* SkeletalState = !bApi ? TEXT("api_unavailable") : (bSkeletalOn ? TEXT("on") : TEXT("off"));
+    int32 SkLive = 0, SkPending = 0, SkCutoutRegistered = 0, SkSerialMismatch = 0, SkSerialUnknown = 0;
+    int32 CutoutMeshes = 0, CutoutGeomUnknown = 0;
+    uint64 SkVxLive = 0, CutoutV = 0, CutoutT = 0, CutoutBytes = 0;
+    for (const auto& Pair : SkeletalEntityMap)
+    {
+        const FSkeletalEntityInfo& Info = Pair.Value;
+        (Info.Entity ? SkLive : SkPending) += 1;
+        if (Info.bCutout)
+        {
+            // Own mesh, never the shared cache: counted on CutoutGeom only (not in the upload serial check).
+            ++SkCutoutRegistered;
+            if (Info.CutoutMesh)
+            {
+                if (const FRGLMeshGeom* G = CutoutGeom.Find(static_cast<const void*>(Info.CutoutMesh)))
+                {
+                    ++CutoutMeshes;
+                    CutoutV += static_cast<uint64>(G->Vertices);
+                    CutoutT += static_cast<uint64>(G->Triangles);
+                    CutoutBytes += MeshUploadBytes(*G);
+                    SkVxLive += Info.Entity ? static_cast<uint64>(G->Vertices) : 0;
+                }
+                else
+                {
+                    ++CutoutGeomUnknown;
+                }
+            }
+            continue;
+        }
+        const FSkeletalMeshKey Key{ Info.SkeletalMesh, Info.LODIndex };
+        const FRGLMeshGeom* G = SkeletalMeshGeom.Find(Key);
+        const rgl_mesh_t* Cached = SkeletalMeshCache.Find(Key);
+        const uint64* Recorded = SkeletalEntityUploadSerial.Find(Pair.Key);
+        // A lower bound: only an entity built on the cached upload (same handle and serial) adds the cached mesh's vertices.
+        if (Info.Entity && G && Cached && G->Handle == static_cast<const void*>(*Cached) && Recorded && *Recorded == G->UploadSerial)
+        {
+            SkVxLive += static_cast<uint64>(G->Vertices);
+        }
+        if (!Recorded || !G)
+        {
+            ++SkSerialUnknown;
+        }
+        else if (*Recorded != G->UploadSerial)
+        {
+            ++SkSerialMismatch;
+        }
+    }
+    int32 SkGeomUnknown = 0;
+    uint64 SkV = 0, SkT = 0, SkBytes = 0, SkWeightBytes = 0, SkRestposeBytes = 0;
+    for (const auto& Pair : SkeletalMeshCache)
+    {
+        const FRGLMeshGeom* G = SkeletalMeshGeom.Find(Pair.Key);
+        if (!G || G->Handle != static_cast<const void*>(Pair.Value))
+        {
+            ++SkGeomUnknown;   // left out of the sums
+            continue;
+        }
+        SkV += static_cast<uint64>(G->Vertices);
+        SkT += static_cast<uint64>(G->Triangles);
+        SkBytes += MeshUploadBytes(*G);
+        SkWeightBytes += static_cast<uint64>(FMath::Max<int64>(0, G->WeightBytes));
+        SkRestposeBytes += static_cast<uint64>(FMath::Max<int64>(0, G->RestposeBytes));
+    }
+    const bool bSkBytesComplete = SkGeomUnknown == 0 && SkSerialMismatch == 0 && SkSerialUnknown == 0;
+
+    // ---- The skeletal ranking of this sync (sync phase only) ----
+    const int32 Cap = FMath::Max(0, CVarRGLSkeletalMaxEntities.GetValueOnGameThread());
+    FString RankKeys;
+    const bool bRankNow = bSyncPhase && SkeletalRank.bValid && SkeletalRank.SyncSerial == SceneSyncSerial;
+    const FString RankSerial = SkeletalRank.bValid
+        ? FString::Printf(TEXT("%llu"), static_cast<unsigned long long>(SkeletalRank.SyncSerial)) : FString(TEXT("unavailable"));
+    if (bRankNow)
+    {
+        const FSkeletalRankStats& S = SkeletalRank;
+        RankKeys = FString::Printf(
+            TEXT("skeletal_eligible=%d skeletal_retained=%d skeletal_ranked=%d skeletal_cap=%d skeletal_out_of_rank=%d "
+                 "skeletal_evicted_over_budget=%d skeletal_register_failed=%d skeletal_perm_skipped=%d skeletal_range_skipped=%d "
+                 "skeletal_retry_later=%d skeletal_added=%d skeletal_rank_sync_serial=%s"),
+            S.Eligible, S.Retained, S.Ranked, S.Cap, S.OutOfRank, S.EvictedOverBudget, S.RegisterFailed, S.PermSkipped,
+            S.RangeSkipped, S.RetryLater, S.Added, *RankSerial);
+    }
+    else
+    {
+        const TCHAR* Reason = !bSyncPhase ? TEXT("not_a_sync") : (!bSkeletalOn ? TEXT("skeletal_off") : TEXT("no_sync_yet"));
+        RankKeys = FString::Printf(
+            TEXT("skeletal_eligible=unavailable skeletal_retained=unavailable skeletal_ranked=unavailable skeletal_cap=%d "
+                 "skeletal_out_of_rank=unavailable skeletal_evicted_over_budget=unavailable skeletal_register_failed=unavailable "
+                 "skeletal_perm_skipped=unavailable skeletal_range_skipped=unavailable skeletal_retry_later=unavailable "
+                 "skeletal_added=unavailable skeletal_rank_sync_serial=%s skeletal_rank_reason=%s"),
+            Cap, *RankSerial, Reason);
+    }
+
+    // ---- The line ----
+    FString StampReasons;
+    const FString Stamp = MemoryStamp(StampReasons);
+    FString Line = FString::Printf(
+        TEXT("rgl_memory phase=%s %s gframe=%llu sync_serial=%llu sensors=%d "
+             "entities_regular=%d entities_regular_static=%d entities_regular_nonstatic=%d entities_regular_mobility_unknown=%d "
+             "mobility_changed_since_reg=%d "
+             "ism_components=%d ism_instances=%lld ism_instances_static=%lld ism_instances_nonstatic=%lld "
+             "ism_instances_mobility_unknown=%lld"),
+        Phase, *Stamp,
+        static_cast<unsigned long long>(GFrameCounter), static_cast<unsigned long long>(SceneSyncSerial),
+        RegisteredSensors.Num(),
+        EntityMap.Num(), RegStatic, RegNonStatic, RegUnknown, MobilityChanged,
+        ISMCEntityMap.Num(), static_cast<long long>(IsmInstances), static_cast<long long>(IsmStatic),
+        static_cast<long long>(IsmNonStatic), static_cast<long long>(IsmUnknown));
+    Line += FString::Printf(
+        TEXT(" meshes_cached=%d meshes_live=%d meshes_idle=%d meshes_unaccounted=%d meshes_geom_unknown=%d geom_mismatch=%d "
+             "refs_without_cache=%d entity_serial_mismatch=%d entity_serial_unknown=%d bytes_complete=%d "
+             "unique_vertices=%llu unique_triangles=%llu unique_bytes=%llu "
+             "static_exclusive_bytes=%llu nonstatic_exclusive_bytes=%llu cross_mobility_shared_bytes=%llu "
+             "idle_unique_bytes=%llu unknown_unique_bytes=%llu "
+             "regular_exclusive_bytes=%llu ism_exclusive_bytes=%llu regular_ism_shared_bytes=%llu ref_expanded_bytes=%llu"),
+        MeshCache.Num(), MeshesLive, MeshesIdle, Unaccounted, GeomUnknown, GeomMismatch,
+        RefsWithoutCache, SerialMismatch, SerialUnknown, bBytesComplete ? 1 : 0,
+        static_cast<unsigned long long>(UniqueV), static_cast<unsigned long long>(UniqueT),
+        static_cast<unsigned long long>(UniqueBytes),
+        static_cast<unsigned long long>(StaticEx), static_cast<unsigned long long>(NonStaticEx),
+        static_cast<unsigned long long>(CrossShared), static_cast<unsigned long long>(IdleBytes),
+        static_cast<unsigned long long>(UnknownBytes), static_cast<unsigned long long>(RegularEx),
+        static_cast<unsigned long long>(IsmEx), static_cast<unsigned long long>(RegIsmShared),
+        static_cast<unsigned long long>(RefExpanded));
+    Line += FString::Printf(
+        TEXT(" uploads_ok_total=%llu upload_bytes_total=%llu upload_failed_total=%llu mesh_destroy_ok_total=%llu "
+             "mesh_destroy_failed_total=%llu destroyed_bytes_total=%llu destroyed_geom_unknown=%llu idle_destroyed_total=%llu"),
+        static_cast<unsigned long long>(MemTotals.UploadsOk), static_cast<unsigned long long>(MemTotals.UploadBytes),
+        static_cast<unsigned long long>(MemTotals.UploadFailed), static_cast<unsigned long long>(MemTotals.DestroyOk),
+        static_cast<unsigned long long>(MemTotals.DestroyFailed), static_cast<unsigned long long>(MemTotals.DestroyedBytes),
+        static_cast<unsigned long long>(MemTotals.DestroyedGeomUnknown),
+        static_cast<unsigned long long>(MemTotals.IdleDestroyed));
+    Line += FString::Printf(
+        TEXT(" skeletal=%s skeletal_registered=%d skeletal_live_entities=%d skeletal_pending_pose=%d skeletal_cutout_registered=%d %s"
+             " skeletal_cutout_build_failed_total=%llu"),
+        SkeletalState, SkeletalEntityMap.Num(), SkLive, SkPending, SkCutoutRegistered, *RankKeys,
+        static_cast<unsigned long long>(MemTotals.SkeletalCutoutBuildFailed));
+    Line += FString::Printf(
+        TEXT(" skeletal_cached_meshes=%d skeletal_unique_vertices=%llu skeletal_unique_triangles=%llu skeletal_unique_bytes=%llu "
+             "skeletal_meshes_geom_unknown=%d skeletal_entity_serial_mismatch=%d skeletal_entity_serial_unknown=%d "
+             "skeletal_bytes_complete=%d skeletal_vertices_x_live_entities=%llu skeletal_anim_bytes_est=%llu "
+             "skeletal_weight_bytes=%llu skeletal_restpose_bytes=%llu"),
+        SkeletalMeshCache.Num(), static_cast<unsigned long long>(SkV), static_cast<unsigned long long>(SkT),
+        static_cast<unsigned long long>(SkBytes), SkGeomUnknown, SkSerialMismatch, SkSerialUnknown,
+        bSkBytesComplete ? 1 : 0, static_cast<unsigned long long>(SkVxLive),
+        static_cast<unsigned long long>(24ull * SkVxLive),   // an estimate (rgl.SkeletalMesh.MaxEntities' 24 B/vertex)
+        static_cast<unsigned long long>(SkWeightBytes), static_cast<unsigned long long>(SkRestposeBytes));
+    const bool bGround = (GroundMesh != nullptr);
+    Line += FString::Printf(
+        TEXT(" cutout_meshes=%d cutout_vertices=%llu cutout_triangles=%llu cutout_bytes=%llu cutout_geom_unknown=%d "
+             "ground_plane=%d ground_bytes=%llu "
+             "device_resident_bytes=unavailable device_reason=no_rgl_allocator_counter "
+             "cuda=unavailable cuda_reason=context_identity_unproven telemetry_ms=%.3f"),
+        CutoutMeshes, static_cast<unsigned long long>(CutoutV), static_cast<unsigned long long>(CutoutT),
+        static_cast<unsigned long long>(CutoutBytes), CutoutGeomUnknown, bGround ? 1 : 0,
+        static_cast<unsigned long long>(bGround ? 12ull * 4ull + 12ull * 2ull : 0ull),   // CreateGroundPlane's quad
+        (FPlatformTime::Seconds() - StartSeconds) * 1000.0);
+    EmitMemoryLine(Line + StampReasons);
+}
+
+#if !UE_BUILD_SHIPPING
+void FRGLSceneManager::SetMemoryTelemetry_ForTest(bool bOn)
+{
+    GRglMemTelemetry = bOn;
+}
+void FRGLSceneManager::GetMemoryTelemetryMapSizes_ForTest(int32& OutNum, SIZE_T& OutAllocated) const
+{
+    OutNum = StaticMeshGeom.Num() + SkeletalMeshGeom.Num() + CutoutGeom.Num() + EntityUploadSerial.Num() +
+             IsmEntityUploadSerial.Num() + SkeletalEntityUploadSerial.Num();
+    // Bytes beyond a default-constructed map of the same type: an empty TMap already reports the inline capacity of
+    // its sparse array's TBitArray (FDefaultBitArrayAllocator = TInlineAllocator<4>: 16 bytes, no heap allocation), so
+    // the raw GetAllocatedSize of the six empty maps is 96, not 0. Any Add / Reserve (even after a Remove) exceeds it.
+    auto Excess = [](const auto& Map) -> SIZE_T
+    {
+        const SIZE_T Empty = std::decay_t<decltype(Map)>().GetAllocatedSize();
+        const SIZE_T Now = Map.GetAllocatedSize();
+        return Now > Empty ? Now - Empty : 0;
+    };
+    OutAllocated = Excess(StaticMeshGeom) + Excess(SkeletalMeshGeom) + Excess(CutoutGeom) + Excess(EntityUploadSerial) +
+                   Excess(IsmEntityUploadSerial) + Excess(SkeletalEntityUploadSerial);
+}
+bool FRGLSceneManager::GetStaticMeshGeom_ForTest(const UStaticMesh* Mesh, int32& OutVertices, int32& OutTriangles) const
+{
+    const FRGLMeshGeom* G = Mesh ? StaticMeshGeom.Find(FObjectKey(Mesh)) : nullptr;
+    if (!G)
+    {
+        return false;
+    }
+    OutVertices = G->Vertices;
+    OutTriangles = G->Triangles;
+    return true;
+}
+void FRGLSceneManager::CorruptEntityUploadSerial_ForTest(const UStaticMeshComponent* Component)
+{
+    UStaticMeshComponent* Key = const_cast<UStaticMeshComponent*>(Component);
+    if (uint64* Serial = EntityUploadSerial.Find(Key))
+    {
+        *Serial += 1000000;
+    }
+    else
+    {
+        EntityUploadSerial.Add(Key, ~0ull);
+    }
+}
+void FRGLSceneManager::RecordSkeletalRank_ForTest(int32 Eligible, int32 Retained, int32 Ranked, int32 Cap, int32 EvictedOverBudget)
+{
+    RecordSkeletalRank(Eligible, Retained, Ranked, Cap, EvictedOverBudget, 0, 0, 0, 0, 0);
+}
+#endif
 
 // ============================================================================
 // Debug hit dump settings (rgl.Debug.HitDump*; the dump itself is in RGLBackendImpl.cpp)

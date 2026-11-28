@@ -9,6 +9,8 @@
 #include "Carla/Actor/ActorBlueprintFunctionLibrary.h"
 #include "Carla/Game/Tagger.h"
 #include "Carla/Sensor/CarlaLidarSubsystem.h"
+#include "Carla/Sensor/HSSLidar.h"
+#include "Carla/Sensor/RayCastLidar.h"
 
 #include <util/disable-ue4-macros.h>
 #include "carla/geom/Math.h"
@@ -24,6 +26,7 @@
 #include <util/ue-header-guard-end.h>
 #include "Landscape.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace crp = carla::rpc;
@@ -46,6 +49,12 @@ void ARayCastSemanticLidar::BeginPlay()
   {
     LidarSubsystem->RegisterLidar(this);
   }
+  // Lidar work counters: decided here on the game thread, before the subsystem dispatches any scan. AHSSLidar
+  // overrides SimulateLidar / SendData and is not counted.
+  if (FLidarWorkCounters::IsEnabled() && !IsA<AHSSLidar>())
+  {
+    StartWorkCounters();
+  }
 }
 
 void ARayCastSemanticLidar::EndPlay(EEndPlayReason::Type EndPlayReason)
@@ -54,7 +63,77 @@ void ARayCastSemanticLidar::EndPlay(EEndPlayReason::Type EndPlayReason)
   {
     LidarSubsystem->UnregisterLidar(this);
   }
+  // Lidar work counters: the final line from the counts already folded (a pending scan is not folded here).
+  if (bWorkCounters)
+  {
+    WorkCounters.EmitFinal();
+  }
   Super::EndPlay(EndPlayReason);
+}
+
+void ARayCastSemanticLidar::StartWorkCounters()
+{
+  bWorkCounters = true;
+  WorkPending = FWorkPending();
+  double SimT = 0.0;
+  const bool bSimT = LidarWorkCounters::EpisodeSimTime(this, SimT);
+  WorkCounters.Begin(IsA<ARayCastLidar>() ? ELidarWorkBackend::RayCast : ELidarWorkBackend::RayCastSemantic,
+                     static_cast<uint64>(reinterpret_cast<UPTRINT>(this)), FLidarWorkCounters::EveryFrames(),
+                     LidarWorkCounters::CarlaFrame(), bSimT, SimT);
+}
+
+void ARayCastSemanticLidar::SetWorkCountersEnabled_ForTest(bool bEnable)
+{
+  if (bEnable)
+  {
+    StartWorkCounters();
+  }
+  else
+  {
+    bWorkCounters = false;
+    WorkPending = FWorkPending();
+  }
+}
+
+void ARayCastSemanticLidar::FoldWorkCountersEnabled()
+{
+  if (WorkCounters.bFinalEmitted)
+  {
+    return;
+  }
+  double SimT = 0.0;
+  const bool bSimT = LidarWorkCounters::EpisodeSimTime(this, SimT);
+  WorkCounters.Stamp(LidarWorkCounters::CarlaFrame(), bSimT, SimT);
+  if (WorkCounters.NeedsActorId())
+  {
+    uint32 Id = 0;
+    const ELidarWorkActorId State = LidarWorkCounters::FindActorId(this, Id);
+    WorkCounters.SetActorId(State, Id);
+  }
+  if (WorkPending.bSet)
+  {
+    if (WorkPending.bSkipped)
+    {
+      WorkCounters.FoldRayCast(/*bSkipped=*/true, 0, 0);
+    }
+    else
+    {
+      // The rays PreprocessRays kept (the drop-off of ARayCastLidar): the condition array does not change before the
+      // next SimulateLidar, and it is counted here on the game thread, outside the physics lock.
+      uint64 Traced = 0;
+      const size_t Channels = FMath::Min<size_t>(WorkPending.Channels, RayPreprocessCondition.size());
+      for (size_t Ch = 0; Ch < Channels; ++Ch)
+      {
+        const std::vector<bool> &Cond = RayPreprocessCondition[Ch];
+        const size_t N = FMath::Min<size_t>(Cond.size(), WorkPending.Points);
+        Traced += static_cast<uint64>(std::count(Cond.begin(), Cond.begin() + N, true));
+      }
+      const uint64 Total = static_cast<uint64>(WorkPending.Channels) * static_cast<uint64>(WorkPending.Points);
+      WorkCounters.FoldRayCast(/*bSkipped=*/false, Traced, Total > Traced ? Total - Traced : 0);
+    }
+    WorkPending = FWorkPending();
+  }
+  WorkCounters.MaybeEmit();
 }
 
 void ARayCastSemanticLidar::Set(const FActorDescription &ActorDescription)
@@ -92,6 +171,7 @@ void ARayCastSemanticLidar::CreateLasers()
 void ARayCastSemanticLidar::SendData(const float DeltaTime)
 {
   TRACE_CPUPROFILER_EVENT_SCOPE(ARayCastSemanticLidar::SendData);
+  FoldWorkCounters();
   auto DataStream = GetDataStream(*this);
   auto SensorTransform = DataStream.GetSensorTransform();
   {
@@ -134,6 +214,11 @@ void ARayCastSemanticLidar::SimulateLidar(const float DeltaTime, bool bLockPhysi
         Warning,
         TEXT("%s: no points requested this frame, try increasing the number of points per second."),
         *GetName());
+    if (bWorkCounters)
+    {
+      WorkPending.bSet = true;
+      WorkPending.bSkipped = true;
+    }
     return;
   }
 
@@ -194,6 +279,15 @@ void ARayCastSemanticLidar::SimulateLidar(const float DeltaTime, bool bLockPhysi
   else
   {
     RunChannelRaycasts();
+  }
+
+  // Lidar work counters: the traces are done (outside the channel ParallelFor; the bits are counted on the game thread).
+  if (bWorkCounters)
+  {
+    WorkPending.bSet = true;
+    WorkPending.bSkipped = false;
+    WorkPending.Channels = ChannelCount;
+    WorkPending.Points = PointsToScanWithOneLaser;
   }
 
   ComputeAndSaveDetections(ActorTransform);

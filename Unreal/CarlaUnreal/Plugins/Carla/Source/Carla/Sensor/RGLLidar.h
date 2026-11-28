@@ -20,6 +20,7 @@
 #include "Carla/Sensor/Sensor.h"
 #include "Carla/Sensor/LidarDescription.h"
 #include "Carla/RGL/IRGLBackend.h"
+#include "Carla/Sensor/LidarWorkCounters.h"
 
 #include <util/disable-ue4-macros.h>
 #include <carla/sensor/data/LidarData.h>
@@ -119,4 +120,18 @@ private:
     /// Buffered world-space points for viewport drawing (populated by CollectResults).
     TArray<FVector> RglLidarDrawWorldPoints;
     TArray<float> RglLidarDrawIntensities;
+
+    // ---- Work counters (-lidar-work-counters=1; LidarWorkCounters.h) ----
+
+    /// Decided on the game thread when the session is created; while false nothing below is touched.
+    bool bRglWorkCounters = false;
+
+    /// This sensor's counters (one inst per session).
+    FLidarWorkCounters RglWorkCounters;
+
+    /// One fold after a tick: frame, episode time and actor id of this tick, the session's counters, and a periodic
+    /// line when due. bNoSession: the tick found no session or no backend.
+    void FoldRglWorkCounters(IRGLBackend* Backend, bool bNoSession);
+    /// Starts the work counters when the switch is on (Backend may be null: no backend or no session).
+    void BeginRglWorkCounters(IRGLBackend* Backend);
 };

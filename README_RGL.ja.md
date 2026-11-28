@@ -609,3 +609,87 @@ Update が `rgl.Scene.MaxIsmInstanceChangesPerUpdate` の上限の内で順に�
 queue がそこに届いたときに捨てる。
 
 WP の非 Static queue は別である。`wp_pending` は現在の job 数、`wp_queue_age_max_s` は現在待つ作成の最長 age (sim 秒)。`wp_check_n`・`wp_check_instances`・`wp_check_ms`・`wp_entity_added`・`wp_entity_removed`・`wp_entity_ms` は前の sync log 行からの合計で、`wp_check_max_ms` は同区間の単一確認の最大時間である。`wp_inrange_added`/`wp_inrange_ms` は、queue を作った時点でどれかのセンサーの生の range 内にあった部品の、この Update だけの追加で、upload と最初の API 待ちも含む。`wp_sync_bound_s`/`wp_create_latency_s`/`wp_margin_m` は今回の sync の horizon、`wp_violations` は前の行からの violation 数、`wp_deadline_syncs` は累積である。`wp_promoted` は現在の昇格済み候補数。`wp_entities_total` は regular + 全 ISM instance + live skeletal の合計 (synthetic ground を除外)、`wp_nonstatic_registered` は Stationary を含む regular/ISM の非 Static 数 (skeletal を除外) である。従来の `entities` key は regular の entity map の件数のまま。audit の `missing_wp_culled_in_range` は pending 中も含め、既知の WP 候補が生の range 内で未登録の数であり、Static mesh の作成 queue の件数ではない。
+
+## 計測の switch (既定は off)
+
+互いに独立な 3 つの switch が、grep しやすい `key=value` の行を stderr に出す。どの build 構成でも出る (Shipping
+を含む)。3 つとも既定は off で、off のとき追加された経路は cache 済みの bool を読むだけである。server が測れない
+値は 0 ではなく `unavailable` と出し、`<key>_reason=` を添える。
+
+| switch | CVar | 行 | 数えるもの |
+|---|---|---|---|
+| `-lidar-work-counters=1`、`-lidar-work-counters-every=N` (既定 40) | `carla.Lidar.WorkCounters`、`carla.Lidar.WorkCountersEvery` | `lidar_work` | lidar ごと (RGL と ray_cast。`sensor.lidar.hss_lidar` は対象外) の scan と ray の累積。 |
+| `-rgl-memory-telemetry=1` | `rgl.Telemetry.Memory` | `rgl_memory` | RGL の scene の entity と、一意の mesh の upload 量。scene の sync の後と、最後のセンサーの登録解除の前後に出る。 |
+| `-texture-pressure-telemetry=1`、`-texture-pressure-telemetry-every=N` (既定 40) | (なし) | `texture_pressure` | texture streaming の pool、RHI の texture の memory、2D texture の resident な mip。lidar の backend に関係なく出る。 |
+
+### `lidar_work`
+
+```text
+lidar_work kind=registered|periodic|final backend=rgl|ray_cast|ray_cast_semantic inst=<n> actor_id=<id|unavailable> sensor=0x<hex>
+  frame=<CARLA frame> sim_t=<s|unavailable> every=<N> frame_first= frame_last= sim_t_first= sim_t_last=
+  scans_ok= scans_failed= scans_skipped= skip_last_reason= rays_known=<0|1> rays_attempted= rays_per_scan_last=
+  rays_masked= rays_dropped= ray_setup= mask_setup= scans_ok_rays_unknown= readback_ok= readback_failed= [<key>_reason=...]
+```
+
+- `kind=registered` は、センサーが数え始めたときに 1 回だけ出る。数はすべて 0
+  (ゼロ基準。RGL の ray は下を参照)。その後、N の倍数の CARLA frame ごとに、その frame 以降の最初の scan で `periodic` の行が出る。センサーの終了時には `final` が出る。
+  値は累積なので、行の差を取って使う。
+- `inst` は process の中で counter の組に振る番号。`registered` の行の時点では CARLA の actor ID はまだ無い
+  (`actor_id_reason=not_registered_yet`)。ID を初めて持った行が、それを `inst` に結び付ける。
+- RGL: `rays_attempted` は pattern の ray の数 × 受け付けられた graph の実行の回数 (受け付け = GPU の処理の完了では
+  ない)。ray mask で切った ray は `rays_masked` に入る。ray か mask の設定が一度でも失敗すると、その `inst` の ray の
+  列はずっと `unavailable` になる (`rays_known=0`)。`readback_*` は点を読み戻した scan を数える。
+- ray_cast: `rays_attempted` は drop-off の後で trace した ray の数、`rays_dropped` は drop-off で外した ray の数。
+- `ray_setup=` / `mask_setup=` (RGL): `ok`、`failed`、`none` (ray mask が無い。`mask_setup` だけ)、`not_run` (まだ
+  設定していない。scan がまだ無い、たとえば `registered` の行。またはセンサーに RGL の session が無い)。ray_cast は
+  `not_applicable` を出す。RGL の ray の設定が成功するまで (`ray_setup=not_run`、たとえば `registered` の行) は、ray の
+  列を 0 ではなく `unavailable` とし、`rays_known=0 rays_reason=ray_setup_not_run` を出す。
+- session の無い RGL の lidar (RGL の backend が無い、または session を作れなかった) も `registered` と `final` を
+  出す。その tick は 1 つずつ skip として数え、`skip_last_reason=no_session` とする。ray の列は `unavailable` のまま
+  (`rays_reason=ray_setup_not_run`)。
+
+### `rgl_memory`
+
+```text
+rgl_memory phase=post_sync|pre_last_unregister|post_last_unregister frame= t= scene_t= gframe= sync_serial= sensors=
+  entities_regular*= ism_components= ism_instances*= meshes_cached= meshes_live= meshes_idle= meshes_geom_unknown=
+  bytes_complete=<0|1> unique_vertices= unique_triangles= unique_bytes= static_exclusive_bytes= nonstatic_exclusive_bytes=
+  cross_mobility_shared_bytes= idle_unique_bytes= regular_exclusive_bytes= ism_exclusive_bytes= regular_ism_shared_bytes=
+  ref_expanded_bytes= uploads_ok_total= mesh_destroy_ok_total= destroyed_bytes_total= idle_destroyed_total= skeletal*=
+  cutout_*= ground_bytes= device_resident_bytes=unavailable cuda=unavailable telemetry_ms=
+rgl_memory_unregister_miss reason=sensor_not_registered manager_initialized= sensors= frame= t= scene_t=
+```
+
+- `frame=` と `t=` (episode の経過時間) は、行を出すときに一緒に読む。`scene_t=` は scene を最後に更新したときの
+  simulation time。分からない時刻は 0 ではなく `unavailable` とし、`t_reason=` / `scene_t_reason=` を添える。
+- mesh の bytes は server が RGL に upload する量 (頂点 1 つあたり 12 B、三角形 1 つあたり 12 B)。一意の mesh は
+  1 回だけ数える。mobility の区分 (`static_exclusive`・`nonstatic_exclusive`・`cross_mobility_shared`) と regular /
+  ISM の区分は、同じ量の別々の分け方である。足し合わせない。
+- switch を入れる前に upload された mesh は形が記録されていない。`meshes_geom_unknown` に数えて和からは外し、
+  `bytes_complete=0` とする。`*_total` の数は累積。
+- `skeletal_anim_bytes_est` は推定値 (live な entity の頂点 1 つあたり 24 B)。GPU に常駐する量 (加速構造・buffer) は
+  RGL に counter が無いので、常に `unavailable`。
+
+### `texture_pressure`
+
+```text
+texture_pressure kind=config|sample frame= sim_t= gframe= world_serial= pool_cvar_mib= pool_cvar_setby= fixed_pool_cvar=
+  fixed_pool_setby= limit_to_vram_cvar= limit_to_vram_setby= fully_load_used_textures_cvar= vram_percentage=
+  pool_bytes= pool_limited= total_graphics_bytes= rhi_pool_tracked_bytes= rhi_nonpool_bytes= rhi_pool_headroom_bytes=
+  rhi_over_pool= textures_scanned= resident_bytes= requested_bytes= full_bytes= textures_below_requested=
+  textures_below_full= textures_stream_pending= textures_excluded_*= resident_drop_bytes= resident_drop_textures=
+  drop_substitute=net_resident_decrease_between_samples required_bytes=unavailable ... evicted_bytes=unavailable scan_ms=
+```
+
+- `kind=config` (pool の設定だけ) は、最初の sample と、その値のどれかが変わったときに出る。`sample` は N の
+  CARLA frame ごとに出る。game の world ごとに、予定・`world_serial`・drop の基準を別に持つ。その world の前回より
+  小さい CARLA frame (新しい episode) が来たら、新しい `world_serial` でやり直す
+  (`resident_drop_reason=frame_rollback`)。
+- RHI・pool・residency の列には、初期化済みの Vulkan の RHI と、texture streaming が有効なことが要る。そうでなければ
+  `unavailable` と `rhi_reason=` / `pool_reason=` / `residency_reason=` を出す (null の RHI は初期値を返し、それは使用量
+  ではない)。streamer の required / wanted / budget の値は Shipping では更新されず、eviction の counter も見つから
+  なかったので、これらの列は常に `unavailable`。
+- `resident_drop_*` は eviction の counter ではなく近似である。texture ごとの、2 つの sample の間の resident な bytes の
+  減少を足したもの。同じ場所に作り直された texture を多く数えることがあり、落ちて一部が戻った texture を少なく数え、
+  sample の間に落ちて戻ったものは見えない。texture の圧力は主に `pool_bytes` と `rhi_pool_tracked_bytes` /
+  `rhi_over_pool` の比較と `textures_below_requested` で判断し、drop は補助の証拠にだけ使う。

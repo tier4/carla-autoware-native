@@ -197,6 +197,8 @@ void ARGLLidar::CreateRGLGraph()
     {
         UE_LOG(LogCarla, Warning,
             TEXT("ARGLLidar: No RGL backend registered (CarlaRGL module not loaded or ENABLE_RGL=OFF)."));
+        // Work counters: still counted without a backend (every tick a no_session skip, then the final line).
+        BeginRglWorkCounters(nullptr);
         return;
     }
 
@@ -228,16 +230,50 @@ void ARGLLidar::CreateRGLGraph()
     if (!RGLSessionHandle)
     {
         UE_LOG(LogCarla, Error, TEXT("ARGLLidar: Backend failed to create session."));
+        // Work counters: still counted without a session (every tick a no_session skip, then the final line).
+        BeginRglWorkCounters(nullptr);
         return;
     }
 
     bGraphCreated = true;
     bRglRos2Active = !Config.Ros2Topic.IsEmpty();
     UE_LOG(LogCarla, Log, TEXT("ARGLLidar: Session created via CarlaRGL backend"));
+
+    BeginRglWorkCounters(Backend);
+}
+
+void ARGLLidar::BeginRglWorkCounters(IRGLBackend* Backend)
+{
+    // Work counters (-lidar-work-counters=1): decided here, on the game thread, before the first tick. The registered
+    // line is the zero baseline of this inst (the actor registry does not know the sensor yet). Without a session
+    // (no backend or CreateSession failed) the sensor key is the actor and every tick counts as a no_session skip.
+    if (!FLidarWorkCounters::IsEnabled() || bRglWorkCounters)
+    {
+        return;
+    }
+    bRglWorkCounters = true;
+    uint64 SensorKey = static_cast<uint64>(reinterpret_cast<UPTRINT>(this));
+    if (Backend != nullptr && RGLSessionHandle != nullptr)
+    {
+        Backend->EnableWorkCounters(RGLSessionHandle);
+        SensorKey = static_cast<uint64>(reinterpret_cast<UPTRINT>(RGLSessionHandle));
+    }
+    double SimT = 0.0;
+    const bool bSimT = LidarWorkCounters::EpisodeSimTime(this, SimT);
+    RglWorkCounters.Begin(ELidarWorkBackend::Rgl, SensorKey, FLidarWorkCounters::EveryFrames(),
+        LidarWorkCounters::CarlaFrame(), bSimT, SimT);
 }
 
 void ARGLLidar::DestroyRGLGraph()
 {
+    // Work counters: the final line from the counts already folded, once, before the session goes (also when there
+    // never was a session: the final line then carries the no_session skips).
+    if (bRglWorkCounters)
+    {
+        RglWorkCounters.EmitFinal();
+        bRglWorkCounters = false;
+    }
+
     if (!RGLSessionHandle)
     {
         bGraphCreated = false;
@@ -253,12 +289,49 @@ void ARGLLidar::DestroyRGLGraph()
     bGraphCreated = false;
 }
 
+void ARGLLidar::FoldRglWorkCounters(IRGLBackend* Backend, bool bNoSession)
+{
+    double SimT = 0.0;
+    const bool bSimT = LidarWorkCounters::EpisodeSimTime(this, SimT);
+    RglWorkCounters.Stamp(LidarWorkCounters::CarlaFrame(), bSimT, SimT);
+    if (RglWorkCounters.NeedsActorId())
+    {
+        uint32 Id = 0;
+        const ELidarWorkActorId State = LidarWorkCounters::FindActorId(this, Id);
+        RglWorkCounters.SetActorId(State, Id);
+    }
+    FRGLWorkCounters Session;
+    if (bNoSession || Backend == nullptr || !Backend->GetWorkCounters(RGLSessionHandle, Session))
+    {
+        RglWorkCounters.FoldRglNoSession();
+    }
+    else
+    {
+        RglWorkCounters.FoldRgl(Session);
+    }
+    RglWorkCounters.MaybeEmit();
+}
+
 void ARGLLidar::SimulateLidar(float DeltaSeconds)
 {
-    if (!bGraphCreated || !RGLSessionHandle) return;
+    if (!bGraphCreated || !RGLSessionHandle)
+    {
+        if (bRglWorkCounters)
+        {
+            FoldRglWorkCounters(nullptr, /*bNoSession=*/true);
+        }
+        return;
+    }
 
     IRGLBackend* Backend = FRGLBackendRegistry::Get();
-    if (!Backend) return;
+    if (!Backend)
+    {
+        if (bRglWorkCounters)
+        {
+            FoldRglWorkCounters(nullptr, /*bNoSession=*/true);
+        }
+        return;
+    }
 
     // The point cloud of this sensor reaches ROS only through RGL itself (its own
     // ROS2 node or UDP packets), never through the ROS2 path of the data stream. The
@@ -282,6 +355,12 @@ void ARGLLidar::SimulateLidar(float DeltaSeconds)
         CurrentHorizontalAngle,
         bNeedResults,
         bRglShowLidarPoints);
+
+    // Work counters: this tick's outcome, before any early return (game thread).
+    if (bRglWorkCounters)
+    {
+        FoldRglWorkCounters(Backend, /*bNoSession=*/false);
+    }
 
     if (!bNeedResults || Result.TotalHits <= 0) return;
 
