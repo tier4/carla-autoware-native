@@ -647,7 +647,7 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                         *M);
                 }
 
-                // Both scan timings retain the model's advancing packet times.
+                // firing and velocity_distortion retain the model's advancing packet times; instant does not.
                 UdpOptions |= RGLScanTiming::UdpOptions(Desc.RglScanTiming);
 
                 const FString EffSrcIp = Desc.UdpSourceIp.IsEmpty()
@@ -673,6 +673,25 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                 else
                 {
                     Session->bUdpActive = true;
+                    if (Desc.RglUdpStartStep != 0)
+                    {
+                        // Printed to stdout (also in Shipping builds) so a run log shows what was applied.
+                        const char* Reason = nullptr;
+                        if (!RGLScanTiming::AllowsStartStep(Desc.RglScanTiming)) Reason = "needs_instant";
+                        else if (!RGLDynLoader::HasUdpStartStep()) Reason = "library_without_start_step";
+                        else if (rgl_node_points_udp_publish_set_start_step(Session->UdpPublishNode, Desc.RglUdpStartStep) != RGL_SUCCESS)
+                            Reason = "rgl_error";
+                        if (Reason)
+                        {
+                            std::printf("rgl_udp_start_step_ignored step=%d scan_timing=%s reason=%s\n",
+                                Desc.RglUdpStartStep, TCHAR_TO_UTF8(*Desc.RglScanTiming), Reason);
+                        }
+                        else
+                        {
+                            std::printf("rgl_udp_start_step step=%d model=%s\n", Desc.RglUdpStartStep, TCHAR_TO_UTF8(*M));
+                        }
+                        std::fflush(stdout);
+                    }
                     UE_LOG(LogTemp, Log,
                         TEXT("RGLBackendImpl: UDP publish enabled: model=%s dest=%s:%d opts=0x%08X scan_timing=%s"),
                         *M, *Desc.UdpDestIp, Desc.UdpDestPort, UdpOptions, *Desc.RglScanTiming);

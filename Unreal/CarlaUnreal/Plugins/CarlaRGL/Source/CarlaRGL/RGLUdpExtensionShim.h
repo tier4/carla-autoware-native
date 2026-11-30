@@ -74,6 +74,10 @@ rgl_status_t rgl_node_points_udp_publish(
     const char* dest_ip,
     int32_t dest_port);
 
+// Optional: absent in older libraries (gate on RGLDynLoader::HasUdpStartStep).
+// Sets the azimuthal step the published scan starts from.
+rgl_status_t rgl_node_points_udp_publish_set_start_step(rgl_node_t node, int32_t start_step);
+
 #ifdef __cplusplus
 }
 #endif

@@ -116,8 +116,8 @@ def test_scan_timing_default_leaves_attribute_unset():
 
 
 def test_scan_timing_values_are_passed_through():
-    """scan_timing 'velocity_distortion' / 'firing' → rgl_scan_timing set to that value."""
-    for value in ("velocity_distortion", "firing"):
+    """scan_timing 'velocity_distortion' / 'firing' / 'instant' → rgl_scan_timing set to that value."""
+    for value in ("velocity_distortion", "firing", "instant"):
         bp = FakeBlueprint()
         apply_preset(bp, "HesaiPandar128E4X", scan_timing=value)
         assert bp.attrs.get("rgl_scan_timing") == value, (
@@ -135,15 +135,34 @@ def test_scan_timing_rejects_unknown_value():
     raise AssertionError("Expected ValueError for scan_timing='bogus'")
 
 
-def test_scan_timing_rejects_removed_value():
-    """The removed scan timing is rejected before any attribute is set."""
+def test_udp_start_step_sets_attribute_with_instant():
+    """udp_publish start_step with scan_timing 'instant' → rgl_udp_start_step set."""
     bp = FakeBlueprint()
-    try:
-        apply_preset(bp, "HesaiPandar128E4X", scan_timing="instant")
-    except ValueError:
-        assert not bp.attrs, f"No attribute should be set, got {sorted(bp.attrs)}"
-        return
-    raise AssertionError("Expected ValueError for the removed scan timing")
+    apply_preset(bp, "HesaiPandar128E4X", scan_timing="instant",
+                 udp_publish={"dest_ip": "127.0.0.1", "start_step": 451})
+    assert bp.attrs.get("rgl_udp_start_step") == "451", (
+        f"Expected '451', got {bp.attrs.get('rgl_udp_start_step')!r}")
+
+
+def test_udp_start_step_default_leaves_attribute_unset():
+    """No start_step → rgl_udp_start_step not set (server default 0 applies)."""
+    bp = FakeBlueprint()
+    apply_preset(bp, "HesaiPandar128E4X", scan_timing="instant", udp_publish={"dest_ip": "127.0.0.1"})
+    assert "rgl_udp_start_step" not in bp.attrs, (
+        f"rgl_udp_start_step should not be set, got {bp.attrs.get('rgl_udp_start_step')!r}")
+
+
+def test_udp_start_step_requires_instant():
+    """A non-zero start_step without scan_timing 'instant' → ValueError, before any attribute is set."""
+    for timing in (None, "firing", "velocity_distortion"):
+        bp = FakeBlueprint()
+        try:
+            apply_preset(bp, "HesaiPandar128E4X", scan_timing=timing,
+                         udp_publish={"dest_ip": "127.0.0.1", "start_step": 2})
+        except ValueError:
+            assert not bp.attrs, f"No attribute should be set, got {sorted(bp.attrs)}"
+            continue
+        raise AssertionError(f"Expected ValueError for start_step with scan_timing={timing!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +180,9 @@ def main():
         test_scan_timing_default_leaves_attribute_unset,
         test_scan_timing_values_are_passed_through,
         test_scan_timing_rejects_unknown_value,
-        test_scan_timing_rejects_removed_value,
+        test_udp_start_step_sets_attribute_with_instant,
+        test_udp_start_step_default_leaves_attribute_unset,
+        test_udp_start_step_requires_instant,
     ]
     failures = []
     for fn in tests:

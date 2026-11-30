@@ -205,4 +205,8 @@ struct CARLA_API FLidarDescription
   /// from the capture time, while the points are captured at that one time;
   /// "velocity_distortion" applies sensor motion over the preceding rotation.
   FString RglScanTiming = TEXT("firing");
+
+  /// Azimuthal step the published UDP scan starts from (rgl_udp_start_step, default 0).
+  /// Applied with rgl_scan_timing=instant only.
+  int32 RglUdpStartStep = 0;
 };

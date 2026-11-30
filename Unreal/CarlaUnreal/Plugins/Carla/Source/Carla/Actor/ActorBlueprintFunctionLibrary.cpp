@@ -1938,8 +1938,14 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
     FActorVariation RglScanTiming;
     RglScanTiming.Id = TEXT("rgl_scan_timing");
     RglScanTiming.Type = EActorAttributeType::String;
-    RglScanTiming.RecommendedValues = { TEXT("firing"), TEXT("velocity_distortion") };
+    RglScanTiming.RecommendedValues = { TEXT("firing"), TEXT("velocity_distortion"), TEXT("instant") };
     RglScanTiming.bRestrictToRecommended = true;
+
+    FActorVariation RglUdpStartStep;
+    RglUdpStartStep.Id = TEXT("rgl_udp_start_step");
+    RglUdpStartStep.Type = EActorAttributeType::Int;
+    RglUdpStartStep.RecommendedValues = { TEXT("0") };
+    RglUdpStartStep.bRestrictToRecommended = false;
 
     Definition.Variations.Append({
       Channels,
@@ -1997,7 +2003,8 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
       RglUdpHesaiUdpSequence,
       RglUdpHesaiBlockage,
       RglUdpHesaiPandarDriver,
-      RglScanTiming});
+      RglScanTiming,
+      RglUdpStartStep});
   }
   else
   {
@@ -3254,6 +3261,8 @@ void UActorBlueprintFunctionLibrary::SetLidar(
       "rgl_udp_hesai_pandar_driver_compat", Description.Variations, false);
   Lidar.RglScanTiming = RetrieveActorAttributeToString(
       "rgl_scan_timing", Description.Variations, TEXT("firing"));
+  Lidar.RglUdpStartStep = RetrieveActorAttributeToInt(
+      "rgl_udp_start_step", Description.Variations, 0);
 }
 
 void UActorBlueprintFunctionLibrary::SetGnss(

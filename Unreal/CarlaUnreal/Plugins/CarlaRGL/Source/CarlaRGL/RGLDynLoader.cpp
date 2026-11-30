@@ -73,6 +73,10 @@ static fn_rgl_node_raytrace_configure_id_t fn_rgl_node_raytrace_configure_id = n
 typedef rgl_status_t (*fn_rgl_get_ignored_faces_limit_t)(int32_t*);
 static fn_rgl_get_ignored_faces_limit_t fn_rgl_get_ignored_faces_limit = nullptr;
 
+// Optional (UDP extension with start step): resolved silently, absent in older libraries.
+typedef rgl_status_t (*fn_rgl_node_points_udp_publish_set_start_step_t)(rgl_node_t, int32_t);
+static fn_rgl_node_points_udp_publish_set_start_step_t fn_rgl_node_points_udp_publish_set_start_step = nullptr;
+
 // 9. rgl_node_rays_set_ring_ids
 typedef rgl_status_t (*fn_rgl_node_rays_set_ring_ids_t)(rgl_node_t*, const int32_t*, int32_t);
 static fn_rgl_node_rays_set_ring_ids_t fn_rgl_node_rays_set_ring_ids = nullptr;
@@ -548,6 +552,8 @@ bool RGLDynLoader::Load(const char* LibPath)
     LOAD_FN(rgl_entity_set_pose_world)
     fn_rgl_get_ignored_faces_limit =
         (fn_rgl_get_ignored_faces_limit_t)dlsym(Handle, "rgl_get_ignored_faces_limit");
+    fn_rgl_node_points_udp_publish_set_start_step = (fn_rgl_node_points_udp_publish_set_start_step_t)dlsym(
+        Handle, "rgl_node_points_udp_publish_set_start_step");
 
     if (!allResolved)
     {
@@ -579,6 +585,7 @@ void RGLDynLoader::Unload()
     fn_rgl_entity_set_ignored_by_sensor = nullptr;
     fn_rgl_node_raytrace_configure_id = nullptr;
     fn_rgl_get_ignored_faces_limit = nullptr;
+    fn_rgl_node_points_udp_publish_set_start_step = nullptr;
     fn_rgl_node_rays_set_time_offsets = nullptr;
     fn_rgl_node_raytrace_configure_velocity = nullptr;
     fn_rgl_node_raytrace_configure_distortion = nullptr;
@@ -618,6 +625,17 @@ bool RGLDynLoader::IsLoaded()
 bool RGLDynLoader::IsSensorIgnoreApiAvailable()
 {
     return fn_rgl_entity_set_ignored_by_sensor && fn_rgl_node_raytrace_configure_id;
+}
+
+rgl_status_t rgl_node_points_udp_publish_set_start_step(rgl_node_t node, int32_t start_step)
+{
+    if (!fn_rgl_node_points_udp_publish_set_start_step) return RGL_INVALID_STATE;
+    return fn_rgl_node_points_udp_publish_set_start_step(node, start_step);
+}
+
+bool RGLDynLoader::HasUdpStartStep()
+{
+    return fn_rgl_node_points_udp_publish_set_start_step != nullptr;
 }
 
 bool RGLDynLoader::HasIgnoredFacesLimit()

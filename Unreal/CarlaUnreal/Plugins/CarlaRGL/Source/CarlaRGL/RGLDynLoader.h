@@ -30,6 +30,10 @@ namespace RGLDynLoader
     // faces); libraries that continue with nested traces do not.
     bool HasIgnoredFacesLimit();
 
+    // True when the library exports rgl_node_points_udp_publish_set_start_step (UDP extension
+    // that can rotate the published scan).
+    bool HasUdpStartStep();
+
     // Faces of ignored entities one beam sample may pass (rgl_get_ignored_faces_limit).
     // False when the library does not export it or the call fails.
     bool GetIgnoredFacesLimit(int32_t& OutLimit);

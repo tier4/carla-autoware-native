@@ -21,7 +21,13 @@ bool FRGLScanTimingUdpOptionsTest::RunTest(const FString& Parameters)
         RGLScanTiming::UdpOptions(TEXT("velocity_distortion")), static_cast<uint32>(RGL_UDP_NO_ADDITIONAL_OPTIONS));
     TestTrue(TEXT("firing is a value"), RGLScanTiming::IsValid(TEXT("firing")));
     TestTrue(TEXT("velocity_distortion is a value"), RGLScanTiming::IsValid(TEXT("velocity_distortion")));
-    TestFalse(TEXT("the removed value is rejected"), RGLScanTiming::IsValid(TEXT("instant")));
+    TestTrue(TEXT("instant is a value"), RGLScanTiming::IsValid(TEXT("instant")));
+    TestEqual(TEXT("instant gives every packet the capture time"),
+        RGLScanTiming::UdpOptions(TEXT("instant")), static_cast<uint32>(RGL_UDP_SAME_TIMESTAMP_FOR_PACKETS));
+    TestTrue(TEXT("instant allows a start step"), RGLScanTiming::AllowsStartStep(TEXT("instant")));
+    TestFalse(TEXT("firing does not allow a start step"), RGLScanTiming::AllowsStartStep(TEXT("firing")));
+    TestFalse(TEXT("velocity_distortion does not allow a start step"),
+        RGLScanTiming::AllowsStartStep(TEXT("velocity_distortion")));
     TestFalse(TEXT("an unknown value is not"), RGLScanTiming::IsValid(TEXT("bogus")));
     TestEqual(TEXT("an unknown value adds no option"),
         RGLScanTiming::UdpOptions(TEXT("bogus")), static_cast<uint32>(RGL_UDP_NO_ADDITIONAL_OPTIONS));

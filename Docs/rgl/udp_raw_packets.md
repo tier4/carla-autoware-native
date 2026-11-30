@@ -123,7 +123,8 @@ rest of the LiDAR continues to operate normally.
 | `rgl_udp_hesai_enable_udp_sequence` | bool | `false` | Add UDP sequence-number field |
 | `rgl_udp_hesai_blockage_detection` | bool | `false` | Up-close blockage detection (HesaiQT128C2X only) |
 | `rgl_udp_hesai_pandar_driver_compat` | bool | `false` | Pandar driver compatibility (HesaiPandarQT only) |
-| `rgl_scan_timing` | string | `"firing"` | How a scan's points are timed: `firing` or `velocity_distortion` (see below) |
+| `rgl_scan_timing` | string | `"firing"` | How a scan's points are timed: `firing`, `velocity_distortion` or `instant` (see below) |
+| `rgl_udp_start_step` | int | `0` | Azimuthal step the published scan starts from (`instant` only, see below) |
 
 UDP publishing activates only when `rgl_udp_enabled = true` **and**
 `rgl_udp_dest_ip` is non-empty. With either condition unsatisfied UDP
@@ -138,6 +139,21 @@ UDP packet times relate to the simulation frame that triggers capture.
 |---|---|
 | `firing` (default) | Captures all rays at frame time T. Packet times advance over one rotation starting at T. Existing behavior is unchanged. |
 | `velocity_distortion` | Uses RGL velocity distortion to approximate sensor motion over the preceding rotation. Packet times retain firing intervals, starting at max(0, T − P), where P is the rotation period. For T ≥ P, the nominal azimuth-step window covers the preceding rotation. |
+| `instant` | Captures all rays at frame time T. Every packet carries T (`RGL_UDP_SAME_TIMESTAMP_FOR_PACKETS`), so the times match the points. |
+
+With `instant`, a driver that cuts its scans at an azimuth other than the
+start of the published scan (such as nebula with `cut_angle`) joins two
+captures in one scan, and can give some points negative times. Hesai drivers
+also choose a scan's time at a driver-specific azimuth. `rgl_udp_start_step`
+(Hesai Pandar128E4X and QT128C2X) makes the published scan start at the given
+azimuthal step: azimuth, point data and firing sequence follow the physical
+step, and packets are numbered in sending order. Choose the step from the
+driver's cut and field of view so that each driver scan holds one capture.
+It needs an RGL library that exports
+`rgl_node_points_udp_publish_set_start_step`; otherwise, and with another
+scan timing, the step is not applied and stdout gets
+`rgl_udp_start_step_ignored step=... scan_timing=... reason=<needs_instant|library_without_start_step|rgl_error>`.
+An applied step prints `rgl_udp_start_step step=... model=...`.
 
 With `firing`, the points do not move during the rotation, but their times
 do. A driver that compensates motion per point, such as Autoware's distortion
