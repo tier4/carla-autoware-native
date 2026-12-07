@@ -6,8 +6,12 @@
 
 // Writes the StampClock records to a directory: events.log, ticks.log,
 // captures.log and final. Every line is a sequence of space separated
-// key=value pairs and carries run_id=. String values never contain white space
-// (it is replaced by '_').
+// key=value pairs and carries run_id= (the one given to Open). Names (LiDAR
+// names, event count keys) may contain only [A-Za-z0-9_.-] and must not be
+// empty; anything else is an error and nothing is written for it.
+// events, ticks and captures are flushed on every write so that a watcher can
+// follow a running log; final is published atomically (temp file, then a
+// link that never replaces an existing file).
 //
 // Header only. Not thread safe: all calls must come from one thread.
 // I/O failures never throw: after the first failure every write is ignored,
@@ -21,8 +25,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace carla {
 namespace ros2 {
@@ -53,8 +60,8 @@ inline const char *StampEventTypeName(StampEventType t) {
     case StampEventType::Jump: return "jump";
     case StampEventType::Drift: return "drift";
     case StampEventType::WallJump: return "wall_jump";
-    case StampEventType::NonMono: return "non_mono";
-    case StampEventType::TickNonAdvance: return "tick_non_advance";
+    case StampEventType::NonMono: return "nonmono";
+    case StampEventType::TickNonAdvance: return "tick_nonadvance";
     case StampEventType::HistoryMiss: return "history_miss";
     case StampEventType::Extrapolated: return "extrapolated";
     case StampEventType::EpisodeChange: return "episode_change";
@@ -75,25 +82,37 @@ public:
   }
 
   // Creates the three streaming files in `dir` (which must exist). Fails, and
-  // leaves everything untouched, if any of the four files already exists.
+  // leaves everything untouched, if any of the four entries already exists
+  // (a dangling symbolic link counts as existing).
   bool Open(const std::string &dir, uint64_t run_id) {
     if (!_ok) return false;
     if (_events || _ticks || _captures) return Fail("log already open");
     _dir = dir;
     _run_id = run_id;
-    for (const char *name : {"events.log", "ticks.log", "captures.log", "final"}) {
-      const std::string path = Path(name);
-      if (std::FILE *f = std::fopen(path.c_str(), "r")) {
-        std::fclose(f);
-        return Fail("refusing to overwrite existing file: " + path);
-      }
+    namespace fsys = std::filesystem;
+    for (const char *name : kFiles) {
+      std::error_code ec;
+      const auto st = fsys::symlink_status(Path(name), ec);
+      if (!ec && st.type() != fsys::file_type::not_found)
+        return Fail("refusing to overwrite existing file: " + Path(name));
     }
-    if (!Create("events.log", &_events) || !Create("ticks.log", &_ticks) ||
-        !Create("captures.log", &_captures)) {
-      Close(&_events);
-      Close(&_ticks);
-      Close(&_captures);
-      return false;
+    std::vector<std::string> created;
+    std::FILE **streams[] = {&_events, &_ticks, &_captures};
+    const char *names[] = {"events.log", "ticks.log", "captures.log"};
+    for (int i = 0; i < 3; ++i) {
+      if (!Create(names[i], streams[i])) {
+        // Remove only what this call created.
+        for (const auto &c : created) {
+          std::error_code ec;
+          fsys::remove(c, ec);
+        }
+        for (int j = 0; j < i; ++j) {
+          std::fclose(*streams[j]);
+          *streams[j] = nullptr;
+        }
+        return false;
+      }
+      created.push_back(Path(names[i]));
     }
     return true;
   }
@@ -115,18 +134,25 @@ public:
                   "frame=%llu k=%llu o_lo=%lld o_hi=%lld s_lo=%lld s_hi=%lld unbounded=%d\n",
           U(_run_id), U(seq), episode, S(mono_ns), S(real_ns), S(s_ns), U(frame), U(iv.k),
           S(iv.o_lo), S(iv.o_hi), S(iv.s_lo), S(iv.s_hi), iv.lo_unbounded ? 1 : 0);
+    Flush(_ticks);
   }
 
   void WriteCapture(const CaptureRecord &c) {
     if (!_ok || !_captures) return;
+    if (!ValidName(c.lidar)) {
+      Fail("invalid lidar name (allowed: [A-Za-z0-9_.-], non-empty): " + c.lidar);
+      return;
+    }
     Print(_captures, "run_id=%llu episode=%u lidar=%s capture_id=%llu frame=%llu "
                      "t_base_ns=%lld r_lo_ns=%lld r_hi_ns=%lld o_c_ns=%lld k=%llu\n",
-          U(_run_id), c.episode, Token(c.lidar).c_str(), U(c.capture_id), U(c.frame),
+          U(_run_id), c.episode, c.lidar.c_str(), U(c.capture_id), U(c.frame),
           S(c.t_base_ns), S(c.r_lo_ns), S(c.r_hi_ns), S(c.o_c_ns), U(c.k));
+    Flush(_captures);
   }
 
-  // Flushes and closes the streaming files, then writes `final` (one line).
-  // Call once at the end; an existing `final` makes it fail.
+  // Flushes and closes the streaming files, then publishes `final` (one
+  // line). Call once at the end. Fails if f.run_id differs from Open's, if a
+  // key is invalid, or if `final` already exists; no final is left behind then.
   void WriteFinal(const FinalRecord &f) {
     if (!_ok || !_events) return;
     Flush(_events);
@@ -136,6 +162,11 @@ public:
     Close(&_ticks);
     Close(&_captures);
     if (!_ok) return;
+    if (f.run_id != _run_id) {
+      Fail("final run_id " + std::to_string(f.run_id) + " differs from the opened run_id " +
+           std::to_string(_run_id));
+      return;
+    }
     std::string line = "run_id=" + std::to_string(f.run_id) +
                        " last_event_seq=" + std::to_string(f.last_event_seq) +
                        " ticks=" + std::to_string(f.ticks) +
@@ -143,16 +174,27 @@ public:
                        " last_frame=" + std::to_string(f.last_frame) +
                        " last_s_ns=" + std::to_string(f.last_s_ns) +
                        " last_tick_mono_ns=" + std::to_string(f.last_tick_mono_ns);
-    for (const auto &kv : f.counts)
-      line += " count_" + Token(kv.first) + "=" + std::to_string(kv.second);
-    for (const auto &kv : f.captures_per_lidar)
-      line += " captures_" + Token(kv.first) + "=" + std::to_string(kv.second);
+    for (const auto &kv : f.counts) {
+      if (!ValidName(kv.first)) {
+        Fail("invalid count key: " + kv.first);
+        return;
+      }
+      line += " count_" + kv.first + "=" + std::to_string(kv.second);
+    }
+    for (const auto &kv : f.captures_per_lidar) {
+      if (!ValidName(kv.first)) {
+        Fail("invalid lidar name: " + kv.first);
+        return;
+      }
+      line += " captures_" + kv.first + "=" + std::to_string(kv.second);
+    }
     line += "\n";
-    std::FILE *out = nullptr;
-    if (!Create("final", &out)) return;
-    if (std::fputs(line.c_str(), out) < 0) FailErrno("write failed: " + Path("final"));
-    Close(&out);
+    Publish(line);
   }
+
+  // Test seam: when the hook returns true the write of the temporary final
+  // file is reported as failed. Production code never sets it.
+  void SetFinalWriteFaultForTest(std::function<bool()> hook) { _final_fault = std::move(hook); }
 
   bool ok() const { return _ok; }
   std::string error() const { return _error; }
@@ -163,13 +205,52 @@ private:
 
   std::string Path(const char *name) const { return _dir + "/" + name; }
 
-  // White space and '=' would break the key=value format.
-  static std::string Token(const std::string &s) {
-    if (s.empty()) return "_";
-    std::string out = s;
-    for (char &c : out)
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=') c = '_';
-    return out;
+  static bool ValidName(const std::string &s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  // Writes `line` to a temporary file next to final, then links it to final
+  // (link never replaces an existing file), then removes the temporary file.
+  void Publish(const std::string &line) {
+    namespace fsys = std::filesystem;
+    const std::string tmp = Path("final.tmp");
+    const std::string dst = Path("final");
+    std::FILE *out = nullptr;
+    if (!Create("final.tmp", &out)) return;
+    bool good = std::fputs(line.c_str(), out) >= 0;
+    if (_final_fault && _final_fault()) good = false;
+    if (std::fflush(out) != 0) good = false;
+    if (std::fclose(out) != 0) good = false;
+    std::error_code ec;
+    if (!good) {
+      Fail("write failed: " + tmp);
+      fsys::remove(tmp, ec);
+      return;
+    }
+    fsys::create_hard_link(tmp, dst, ec);
+    if (ec) {
+      // Could not link (existing final, or a file system without links).
+      std::error_code ec2;
+      const auto st = fsys::symlink_status(dst, ec2);
+      if (!ec2 && st.type() != fsys::file_type::not_found) {
+        Fail("refusing to overwrite existing file: " + dst);
+        fsys::remove(tmp, ec2);
+        return;
+      }
+      fsys::rename(tmp, dst, ec2);  // not atomic w.r.t. a racing creator; single writer assumed
+      if (ec2) {
+        Fail("cannot publish " + dst + ": " + ec2.message());
+        fsys::remove(tmp, ec2);
+      }
+      return;
+    }
+    fsys::remove(tmp, ec);
   }
 
   bool Fail(const std::string &msg) {
@@ -205,6 +286,9 @@ private:
     *f = nullptr;
   }
 
+  static constexpr const char *kFiles[] = {"events.log", "ticks.log", "captures.log", "final"};
+
+  std::function<bool()> _final_fault;
   std::FILE *_events = nullptr;
   std::FILE *_ticks = nullptr;
   std::FILE *_captures = nullptr;
