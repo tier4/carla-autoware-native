@@ -12,6 +12,13 @@
 // interval (s_{k-1}, s_k] with an offset that moves from o_lo to o_hi. The
 // offset only ever jumps forward; otherwise it slews at a bounded rate.
 // Header only; depends on neither the game engine nor ROS.
+//
+// Arithmetic: every sum or difference of times and offsets is evaluated in
+// 128 bit and narrowed to int64 only for the final value. A result that does
+// not fit int64 saturates to INT64_MIN / INT64_MAX (no wraparound, no
+// undefined behaviour); no event is raised, because such values are far
+// outside any real wall time and are rejected by the caller's ROS second
+// range check.
 
 #pragma once
 
@@ -24,6 +31,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace carla {
@@ -53,6 +61,12 @@ inline bool ParseInt(const std::string &text, int64_t *out) {
   if (errno != 0 || end == text.c_str() || *end != '\0') return false;
   *out = static_cast<int64_t>(v);
   return true;
+}
+
+inline int64_t Sat(__int128 v) {
+  constexpr __int128 hi = std::numeric_limits<int64_t>::max();
+  constexpr __int128 lo = std::numeric_limits<int64_t>::min();
+  return static_cast<int64_t>(v > hi ? hi : (v < lo ? lo : v));
 }
 
 // Floor division for a signed 128-bit numerator and a positive denominator.
@@ -177,7 +191,9 @@ public:
                               int64_t real_ns, int64_t mono_ns) {
     // 1. wall-clock health: real and monotonic clocks must advance alike.
     if (_have_prev) {
-      const int64_t d = (real_ns - _prev_real) - (mono_ns - _prev_mono);
+      const __int128 d128 = (static_cast<__int128>(real_ns) - _prev_real) -
+                            (static_cast<__int128>(mono_ns) - _prev_mono);
+      const int64_t d = stamp_clock_detail::Sat(d128);
       if (d > kWallJumpNs || d < -kWallJumpNs) {
         SetContext(episode, frame, s_ns, mono_ns);
         Emit(StampEventType::WallJump, d);
@@ -195,16 +211,17 @@ public:
       _had_episode = true;
       _intervals.clear();
       _next_k = 0;
-      const int64_t base = real_ns - s_ns;
+      const int64_t base = stamp_clock_detail::Sat(static_cast<__int128>(real_ns) - s_ns);
       int64_t o0 = base;
       if (!first_ever) {
         _s_min = s_ns - _cfg.back_ns;
         _has_s_min = true;
         if (_have_published) {
           const __int128 want = static_cast<__int128>(_t_old) + _cfg.quantum_ns - _s_min;
-          if (want > o0) o0 = static_cast<int64_t>(want);
+          if (want > o0) o0 = stamp_clock_detail::Sat(want);
         }
-        Emit(StampEventType::EpisodeChange, o0 - base);
+        Emit(StampEventType::EpisodeChange,
+             stamp_clock_detail::Sat(static_cast<__int128>(o0) - base));
       }
       Push(frame, s_ns, s_ns, o0, o0, /*unbounded=*/true);
       return _intervals.back();
@@ -212,32 +229,36 @@ public:
 
     const StampInterval &prev = _intervals.back();
     if (s_ns <= prev.s_hi) {
-      Emit(StampEventType::TickNonAdvance, s_ns - prev.s_hi);
+      Emit(StampEventType::TickNonAdvance,
+           stamp_clock_detail::Sat(static_cast<__int128>(s_ns) - prev.s_hi));
       return prev;
     }
 
     // 2. error before correction.
-    const int64_t ds = s_ns - prev.s_hi;
-    const int64_t e_before = s_ns + prev.o_hi - real_ns;
+    const __int128 ds = static_cast<__int128>(s_ns) - prev.s_hi;
+    const __int128 e128 = static_cast<__int128>(s_ns) + prev.o_hi - real_ns;
+    const int64_t e_before = stamp_clock_detail::Sat(e128);
     int64_t o_lo, o_hi;
     if (e_before > _cfg.max_drift_ns || e_before < -_cfg.max_drift_ns)
       Emit(StampEventType::Drift, e_before);
     if (e_before < -_cfg.step_ns) {
       // Jump forward only, at the head of the interval.
-      const int64_t J = -e_before;
-      o_lo = prev.o_hi + J;
+      const __int128 J128 = -e128;
+      const int64_t J = stamp_clock_detail::Sat(J128);
+      o_lo = stamp_clock_detail::Sat(static_cast<__int128>(prev.o_hi) + J128);
       o_hi = o_lo;
       Emit(StampEventType::Jump, J);
     } else {
       o_lo = prev.o_hi;
       int64_t delta = 0;
-      const int64_t ae = e_before < 0 ? -e_before : e_before;
+      const __int128 ae = e128 < 0 ? -e128 : e128;
       if (ae > _cfg.deadband_ns) {
-        const int64_t limit = static_cast<int64_t>(
-            static_cast<__int128>(_cfg.slew_ppm) * ds / 1'000'000);
-        delta = std::max(-limit, std::min(limit, -e_before));
+        const __int128 limit = static_cast<__int128>(_cfg.slew_ppm) * ds / 1'000'000;
+        const __int128 want = -e128;
+        const __int128 d = want < -limit ? -limit : (want > limit ? limit : want);
+        delta = stamp_clock_detail::Sat(d);
       }
-      o_hi = o_lo + delta;
+      o_hi = stamp_clock_detail::Sat(static_cast<__int128>(o_lo) + delta);
     }
     Push(frame, prev.s_hi, s_ns, o_lo, o_hi, false);
     return _intervals.back();
@@ -248,13 +269,15 @@ public:
     if (_intervals.empty()) return {s_ns, 0};
     const StampInterval &last = _intervals.back();
     if (s_ns > last.s_hi) {
-      Emit(StampEventType::Extrapolated, s_ns - last.s_hi);
-      return {s_ns + last.o_hi, last.k};
+      Emit(StampEventType::Extrapolated,
+           stamp_clock_detail::Sat(static_cast<__int128>(s_ns) - last.s_hi));
+      return {stamp_clock_detail::Sat(static_cast<__int128>(s_ns) + last.o_hi), last.k};
     }
     const StampInterval &first = _intervals.front();
     if (!first.lo_unbounded && s_ns <= first.s_lo) {
-      Emit(StampEventType::HistoryMiss, first.s_lo - s_ns);
-      return {s_ns + first.o_lo, first.k};
+      Emit(StampEventType::HistoryMiss,
+           stamp_clock_detail::Sat(static_cast<__int128>(first.s_lo) - s_ns));
+      return {stamp_clock_detail::Sat(static_cast<__int128>(s_ns) + first.o_lo), first.k};
     }
     // First interval whose s_hi >= s_ns.
     auto it = std::lower_bound(
@@ -267,7 +290,8 @@ public:
   // an episode change); such outputs must be dropped. Counts EpisodeDrop.
   bool Admit(int64_t s_eff_ns) {
     if (!_has_s_min || s_eff_ns >= _s_min) return true;
-    Emit(StampEventType::EpisodeDrop, _s_min - s_eff_ns);
+    Emit(StampEventType::EpisodeDrop,
+         stamp_clock_detail::Sat(static_cast<__int128>(_s_min) - s_eff_ns));
     return false;
   }
 
@@ -285,7 +309,8 @@ public:
       return stamp_ns;
     }
     if (stamp_ns <= it->second) {
-      Emit(StampEventType::NonMono, stamp_ns - it->second);
+      Emit(StampEventType::NonMono,
+           stamp_clock_detail::Sat(static_cast<__int128>(stamp_ns) - it->second));
       stamp_ns = it->second + 1;
     }
     it->second = stamp_ns;
@@ -308,10 +333,13 @@ private:
   static constexpr int64_t kWallJumpNs = 5'000'000;
 
   static int64_t Eval(const StampInterval &iv, int64_t s) {
-    if (iv.lo_unbounded || iv.o_hi == iv.o_lo) return s + iv.o_lo;
-    const __int128 num = static_cast<__int128>(iv.o_hi - iv.o_lo) * (s - iv.s_lo);
-    const __int128 add = stamp_clock_detail::FloorDiv(num, iv.s_hi - iv.s_lo);
-    return static_cast<int64_t>(s + iv.o_lo + add);
+    const __int128 base = static_cast<__int128>(s) + iv.o_lo;
+    if (iv.lo_unbounded || iv.o_hi == iv.o_lo) return stamp_clock_detail::Sat(base);
+    const __int128 num = (static_cast<__int128>(iv.o_hi) - iv.o_lo) *
+                         (static_cast<__int128>(s) - iv.s_lo);
+    const __int128 add = stamp_clock_detail::FloorDiv(
+        num, static_cast<__int128>(iv.s_hi) - iv.s_lo);
+    return stamp_clock_detail::Sat(base + add);
   }
 
   void SetContext(uint32_t episode, uint64_t frame, int64_t s_ns, int64_t mono_ns) {

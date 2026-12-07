@@ -8,6 +8,7 @@
 
 #include <carla/ros2/StampClock.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -282,10 +283,35 @@ TEST(StampClock, Int64RangeNearEpoch) {
   const int64_t big = 7'000'000'000'000'000'000;  // ~7e18 ns
   d.OnTick(1, 1, big, big + w0 - 10 * kMs, 1);
   // |Delta| clamped to 1000 ppm * 7e18 = 7e15, e = 10 ms -> -10 ms.
-  const auto& iv2 = d.DrainNewIntervals().back();
+  const auto ivs2 = d.DrainNewIntervals();
+  ASSERT_FALSE(ivs2.empty());
+  const auto iv2 = ivs2.back();
   ASSERT_EQ(iv2.o_hi - iv2.o_lo, -10 * kMs);
   // s - s_lo = 7e18 / 2 ; (-1e7) * 3.5e18 overflows int64 but not 128 bit.
   EXPECT_EQ(d.Lookup(big / 2).stamp_ns, big / 2 + iv2.o_lo - 5 * kMs);
+}
+
+TEST(StampClock, IntermediateSumsAreWidenedBeforeNarrowing) {
+  // The mapped value fits int64 but s + o_lo (an intermediate) does not.
+  const int64_t M = std::numeric_limits<int64_t>::max();
+  StampClock c(WallConfig(), 1);
+  c.OnTick(1, 0, 0, M - 25 * kMs + 500, 0);
+  const int64_t s1 = 25 * kMs;
+  const auto iv = c.OnTick(1, 1, s1, M - 10 * kMs, s1);
+  // e_before = 10 ms + 500 ns -> slew limited to -25000 ns.
+  ASSERT_EQ(iv.o_hi - iv.o_lo, -25'000);
+  EXPECT_EQ(c.Lookup(s1).stamp_ns, M - 24'500);
+  EXPECT_EQ(c.Lookup(s1 - 1).stamp_ns, M - 24'501);  // interpolation floors to -25000
+}
+
+TEST(StampClock, OutOfRangeResultSaturatesWithoutUB) {
+  const int64_t M = std::numeric_limits<int64_t>::max();
+  StampClock c(WallConfig(), 1);
+  c.OnTick(1, 0, 0, M - 5, 0);
+  // A stamp beyond int64 clamps to INT64_MAX (no wraparound).
+  EXPECT_EQ(c.Lookup(0).stamp_ns, M - 5);
+  const auto l = c.Lookup(1000);  // extrapolated, true value M + 995
+  EXPECT_EQ(l.stamp_ns, M);
 }
 
 TEST(StampClock, ParseArgsRejectsBadValues) {
