@@ -101,14 +101,16 @@ public:
     const char *names[] = {"events.log", "ticks.log", "captures.log"};
     for (int i = 0; i < 3; ++i) {
       if (!Create(names[i], streams[i])) {
-        // Remove only what this call created.
-        for (const auto &c : created) {
-          std::error_code ec;
-          fsys::remove(c, ec);
-        }
+        // Close first (an open file cannot be removed everywhere), then remove
+        // only what this call created.
         for (int j = 0; j < i; ++j) {
           std::fclose(*streams[j]);
           *streams[j] = nullptr;
+        }
+        for (const auto &c : created) {
+          std::error_code ec;
+          fsys::remove(c, ec);
+          if (ec) _error += "; also cannot remove " + c + ": " + ec.message();
         }
         return false;
       }
@@ -235,19 +237,11 @@ private:
     }
     fsys::create_hard_link(tmp, dst, ec);
     if (ec) {
-      // Could not link (existing final, or a file system without links).
+      // No fallback that could replace an existing final: fail instead.
+      Fail("cannot publish " + dst + ": " + ec.message());
       std::error_code ec2;
-      const auto st = fsys::symlink_status(dst, ec2);
-      if (!ec2 && st.type() != fsys::file_type::not_found) {
-        Fail("refusing to overwrite existing file: " + dst);
-        fsys::remove(tmp, ec2);
-        return;
-      }
-      fsys::rename(tmp, dst, ec2);  // not atomic w.r.t. a racing creator; single writer assumed
-      if (ec2) {
-        Fail("cannot publish " + dst + ": " + ec2.message());
-        fsys::remove(tmp, ec2);
-      }
+      fsys::remove(tmp, ec2);
+      if (ec2) _error += "; also cannot remove " + tmp + ": " + ec2.message();
       return;
     }
     fsys::remove(tmp, ec);

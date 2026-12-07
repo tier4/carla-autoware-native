@@ -40,6 +40,13 @@ fs::path MakeTempDir() {
   return {};
 }
 
+// Non-throwing removal of the four log entries (and final.tmp) in dir.
+void RemoveLogs(const std::string &dir) {
+  std::error_code ec;
+  for (const char *m : {"events.log", "ticks.log", "captures.log", "final", "final.tmp"})
+    fs::remove(dir + "/" + m, ec);
+}
+
 std::string ReadAll(const fs::path &path) {
   std::ifstream in(path, std::ios::binary);
   std::ostringstream ss;
@@ -232,23 +239,27 @@ TEST_F(Fixture, OpenRefusesExistingFiles) {
   for (const char *n : {"events.log", "ticks.log", "captures.log", "final"}) {
     const std::string path = dir + "/" + n;
     { std::ofstream(path, std::ios::binary) << "run_id=1\n"; }
-    StampClockLog log;
-    EXPECT_FALSE(log.Open(dir, 2)) << n;
-    EXPECT_FALSE(log.ok());
-    EXPECT_FALSE(log.error().empty());
+    {
+      StampClockLog log;
+      EXPECT_FALSE(log.Open(dir, 2)) << n;
+      EXPECT_FALSE(log.ok());
+      EXPECT_FALSE(log.error().empty());
+    }
     EXPECT_EQ(ReadAll(path), "run_id=1\n");  // untouched, byte for byte
     // A refused Open leaves nothing behind that would block a retry.
     for (const char *m : {"events.log", "ticks.log", "captures.log", "final"})
       EXPECT_EQ(std::string(m) == n, fs::exists(dir + "/" + m)) << m;
-    fs::remove(path);
-    StampClockLog again;
-    EXPECT_TRUE(again.Open(dir, 3)) << n << ": " << again.error();
-    FinalRecord f;
-    f.run_id = 3;
-    again.WriteFinal(f);
-    EXPECT_TRUE(again.ok()) << again.error();
-    for (const char *m : {"events.log", "ticks.log", "captures.log", "final"})
-      fs::remove(dir + "/" + m);
+    std::error_code rec;
+    fs::remove(path, rec);
+    {
+      StampClockLog again;
+      EXPECT_TRUE(again.Open(dir, 3)) << n << ": " << again.error();
+      FinalRecord f;
+      f.run_id = 3;
+      again.WriteFinal(f);
+      EXPECT_TRUE(again.ok()) << again.error();
+    }
+    RemoveLogs(dir);
   }
 }
 
@@ -259,15 +270,17 @@ TEST_F(Fixture, OpenRefusesDanglingSymlinkAndCleansOnlyItsOwnFiles) {
     if (ec) GTEST_SKIP() << "symlinks unavailable: " << ec.message();
     // A bystander file that a failed Open must not remove.
     { std::ofstream(dir + "/unrelated.txt") << "x"; }
-    StampClockLog log;
-    EXPECT_FALSE(log.Open(dir, 2)) << n;
-    EXPECT_FALSE(log.ok());
+    {
+      StampClockLog log;
+      EXPECT_FALSE(log.Open(dir, 2)) << n;
+      EXPECT_FALSE(log.ok());
+    }
     for (const char *m : {"events.log", "ticks.log", "captures.log", "final"})
       EXPECT_EQ(std::string(m) == n, fs::symlink_status(dir + "/" + m, ec).type() !=
                                          fs::file_type::not_found) << m;
     EXPECT_TRUE(fs::exists(dir + "/unrelated.txt"));
-    fs::remove(dir + "/" + n);
-    fs::remove(dir + "/unrelated.txt");
+    RemoveLogs(dir);
+    fs::remove(dir + "/unrelated.txt", ec);
   }
 }
 
@@ -322,16 +335,17 @@ TEST_F(Fixture, FinalRunIdMismatchIsAnErrorAndWritesNoFinal) {
 
 TEST_F(Fixture, InvalidLidarNameIsAnError) {
   for (const char *bad : {"lidar front", "lidar=front", "", "a/b", "caf\xc3\xa9"}) {
-    StampClockLog log;
-    ASSERT_TRUE(log.Open(dir, 1));
-    CaptureRecord c;
-    c.lidar = bad;
-    log.WriteCapture(c);
-    EXPECT_FALSE(log.ok()) << "[" << bad << "]";
-    EXPECT_NE(log.error().find("lidar"), std::string::npos);
-    EXPECT_TRUE(ReadLines(dir + "/captures.log").empty());
-    for (const char *m : {"events.log", "ticks.log", "captures.log", "final"})
-      fs::remove(dir + "/" + m);
+    {
+      StampClockLog log;
+      ASSERT_TRUE(log.Open(dir, 1));
+      CaptureRecord c;
+      c.lidar = bad;
+      log.WriteCapture(c);
+      EXPECT_FALSE(log.ok()) << "[" << bad << "]";
+      EXPECT_NE(log.error().find("lidar"), std::string::npos);
+      EXPECT_TRUE(ReadLines(dir + "/captures.log").empty());
+    }
+    RemoveLogs(dir);
   }
 }
 
@@ -370,5 +384,7 @@ TEST_F(Fixture, FinalIsNotOverwrittenWhenItAppearsLate) {
   log.WriteFinal(f);
   EXPECT_FALSE(log.ok());
   EXPECT_EQ(ReadAll(dir + "/final"), "other\n");
+  EXPECT_FALSE(fs::exists(dir + "/final.tmp"));
+  EXPECT_NE(log.error().find("cannot publish"), std::string::npos) << log.error();
 }
 #endif
