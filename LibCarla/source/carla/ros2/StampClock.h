@@ -1,0 +1,360 @@
+// Copyright (c) 2026 Computer Vision Center (CVC) at the Universitat Autonoma
+// de Barcelona (UAB).
+//
+// This work is licensed under the terms of the MIT license.
+// For a copy, see <https://opensource.org/licenses/MIT>.
+
+// StampClock maps simulation time s (int64 ns) to the timestamps that leave
+// the simulator, so that they follow the wall clock while simulation time
+// itself is never changed.
+//
+// The map P(s) is piecewise linear. Every tick k creates one immutable
+// interval (s_{k-1}, s_k] with an offset that moves from o_lo to o_hi. The
+// offset only ever jumps forward; otherwise it slews at a bounded rate.
+// Header only; depends on neither the game engine nor ROS.
+
+#pragma once
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace carla {
+namespace ros2 {
+
+enum class StampMode { Sim, Wall };
+
+struct StampClockConfig {
+  StampMode mode = StampMode::Sim;
+  int64_t slew_ppm = 1000;
+  int64_t step_ns = 50'000'000;
+  int64_t max_drift_ns = 100'000'000;
+  int64_t deadband_ns = 1'000'000;
+  int64_t history_ns = 2'000'000'000;
+  int64_t back_ns = 0;       // largest span an output may point before s_k
+  int64_t quantum_ns = 1000; // coarsest timestamp granularity of any output
+  std::string log_dir;
+};
+
+namespace stamp_clock_detail {
+
+inline bool ParseInt(const std::string &text, int64_t *out) {
+  if (text.empty()) return false;
+  errno = 0;
+  char *end = nullptr;
+  const long long v = std::strtoll(text.c_str(), &end, 10);
+  if (errno != 0 || end == text.c_str() || *end != '\0') return false;
+  *out = static_cast<int64_t>(v);
+  return true;
+}
+
+// Floor division for a signed 128-bit numerator and a positive denominator.
+inline __int128 FloorDiv(__int128 num, __int128 den) {
+  __int128 q = num / den;
+  if ((num % den != 0) && (num < 0)) --q;
+  return q;
+}
+
+} // namespace stamp_clock_detail
+
+// Parses the `-ros2-stamp-*` options. Arguments that do not start with
+// `-ros2-stamp-` are skipped. Returns nullopt and sets *error on a bad value,
+// an unknown option, or a wall mode without a log directory. In sim mode the
+// tuning options are validated and then ignored; they are appended to
+// *ignored (if not null).
+inline std::optional<StampClockConfig>
+ParseStampClockArgs(const std::vector<std::string> &args, std::string *error,
+                    std::vector<std::string> *ignored) {
+  using stamp_clock_detail::ParseInt;
+  static const std::string prefix = "-ros2-stamp-";
+  constexpr int64_t kMaxMs = 86'400'000; // one day, keeps ns conversion in range
+  StampClockConfig cfg;
+  std::vector<std::string> tuning;
+  bool wall = false;
+  auto fail = [&](const std::string &msg) -> std::optional<StampClockConfig> {
+    if (error) *error = msg;
+    return std::nullopt;
+  };
+  for (const auto &arg : args) {
+    if (arg.compare(0, prefix.size(), prefix) != 0) continue;
+    const auto eq = arg.find('=');
+    if (eq == std::string::npos) return fail("missing value: " + arg);
+    const std::string key = arg.substr(prefix.size(), eq - prefix.size());
+    const std::string val = arg.substr(eq + 1);
+    int64_t n = 0;
+    if (key == "clock") {
+      if (val == "sim") wall = false;
+      else if (val == "wall") wall = true;
+      else return fail("unknown stamp clock mode: " + val);
+      continue;
+    }
+    if (key == "log-dir") {
+      cfg.log_dir = val;
+      tuning.push_back(arg);
+      continue;
+    }
+    if (!ParseInt(val, &n)) return fail("not an integer: " + arg);
+    if (key == "slew-ppm") {
+      if (n < 0 || n >= 1'000'000) return fail("slew-ppm out of range [0, 1000000): " + arg);
+      cfg.slew_ppm = n;
+    } else if (key == "step-ms") {
+      if (n < 0 || n > kMaxMs) return fail("step-ms out of range: " + arg);
+      cfg.step_ns = n * 1'000'000;
+    } else if (key == "max-drift-ms") {
+      if (n < 0 || n > kMaxMs) return fail("max-drift-ms out of range: " + arg);
+      cfg.max_drift_ns = n * 1'000'000;
+    } else if (key == "deadband-us") {
+      if (n < 0 || n > kMaxMs * 1000) return fail("deadband-us out of range: " + arg);
+      cfg.deadband_ns = n * 1000;
+    } else {
+      return fail("unknown option: " + arg);
+    }
+    tuning.push_back(arg);
+  }
+  if (wall) {
+    if (cfg.log_dir.empty()) return fail("wall mode requires -ros2-stamp-log-dir");
+    cfg.mode = StampMode::Wall;
+  } else {
+    // Sim mode: tuning has no effect and stays at the defaults.
+    cfg = StampClockConfig();
+    if (ignored) ignored->insert(ignored->end(), tuning.begin(), tuning.end());
+  }
+  return cfg;
+}
+
+struct StampInterval {
+  uint64_t run_id;
+  uint32_t episode;
+  uint64_t k;
+  uint64_t frame;
+  int64_t s_lo, s_hi, o_lo, o_hi;
+  bool lo_unbounded;
+};
+
+enum class StampEventType {
+  Jump, Drift, WallJump, NonMono, TickNonAdvance, HistoryMiss, Extrapolated,
+  EpisodeChange, EpisodeDrop
+};
+
+// value_ns per type:
+//   Jump: size of the forward jump; Drift: e_before (signed);
+//   WallJump: (delta real) - (delta mono); NonMono: offending stamp - last stamp;
+//   TickNonAdvance: s_k - s_{k-1}; HistoryMiss / Extrapolated: how far the
+//   requested time lies outside the stored span; EpisodeChange: how far the
+//   new offset was pushed beyond w_0 - s_0; EpisodeDrop: s_min - s_effective.
+struct StampEvent {
+  StampEventType type;
+  uint64_t seq;
+  int64_t mono_ns;
+  uint32_t episode;
+  uint64_t frame;
+  int64_t s_ns;
+  int64_t value_ns;
+};
+
+struct StampLookup {
+  int64_t stamp_ns;
+  uint64_t k;
+};
+
+// Not thread safe: the caller serializes access (one update per tick).
+class StampClock {
+public:
+  StampClock(StampClockConfig config, uint64_t run_id)
+      : _cfg(std::move(config)), _run_id(run_id) {}
+
+  // Called once per tick, right after simulation time advanced to s_ns.
+  // Returns the interval of this tick (the latest one if the tick did not
+  // advance and no interval was created).
+  const StampInterval &OnTick(uint32_t episode, uint64_t frame, int64_t s_ns,
+                              int64_t real_ns, int64_t mono_ns) {
+    // 1. wall-clock health: real and monotonic clocks must advance alike.
+    if (_have_prev) {
+      const int64_t d = (real_ns - _prev_real) - (mono_ns - _prev_mono);
+      if (d > kWallJumpNs || d < -kWallJumpNs) {
+        SetContext(episode, frame, s_ns, mono_ns);
+        Emit(StampEventType::WallJump, d);
+      }
+    }
+    _prev_real = real_ns;
+    _prev_mono = mono_ns;
+    _have_prev = true;
+    SetContext(episode, frame, s_ns, mono_ns);
+
+    // Episode change: judged by "a different episode than last time".
+    if (_intervals.empty() || episode != _episode) {
+      const bool first_ever = _intervals.empty() && !_had_episode;
+      _episode = episode;
+      _had_episode = true;
+      _intervals.clear();
+      _next_k = 0;
+      const int64_t base = real_ns - s_ns;
+      int64_t o0 = base;
+      if (!first_ever) {
+        _s_min = s_ns - _cfg.back_ns;
+        _has_s_min = true;
+        if (_have_published) {
+          const __int128 want = static_cast<__int128>(_t_old) + _cfg.quantum_ns - _s_min;
+          if (want > o0) o0 = static_cast<int64_t>(want);
+        }
+        Emit(StampEventType::EpisodeChange, o0 - base);
+      }
+      Push(frame, s_ns, s_ns, o0, o0, /*unbounded=*/true);
+      return _intervals.back();
+    }
+
+    const StampInterval &prev = _intervals.back();
+    if (s_ns <= prev.s_hi) {
+      Emit(StampEventType::TickNonAdvance, s_ns - prev.s_hi);
+      return prev;
+    }
+
+    // 2. error before correction.
+    const int64_t ds = s_ns - prev.s_hi;
+    const int64_t e_before = s_ns + prev.o_hi - real_ns;
+    int64_t o_lo, o_hi;
+    if (e_before > _cfg.max_drift_ns || e_before < -_cfg.max_drift_ns)
+      Emit(StampEventType::Drift, e_before);
+    if (e_before < -_cfg.step_ns) {
+      // Jump forward only, at the head of the interval.
+      const int64_t J = -e_before;
+      o_lo = prev.o_hi + J;
+      o_hi = o_lo;
+      Emit(StampEventType::Jump, J);
+    } else {
+      o_lo = prev.o_hi;
+      int64_t delta = 0;
+      const int64_t ae = e_before < 0 ? -e_before : e_before;
+      if (ae > _cfg.deadband_ns) {
+        const int64_t limit = static_cast<int64_t>(
+            static_cast<__int128>(_cfg.slew_ppm) * ds / 1'000'000);
+        delta = std::max(-limit, std::min(limit, -e_before));
+      }
+      o_hi = o_lo + delta;
+    }
+    Push(frame, prev.s_hi, s_ns, o_lo, o_hi, false);
+    return _intervals.back();
+  }
+
+  // Maps s to a stamp using the stored intervals of the current episode.
+  StampLookup Lookup(int64_t s_ns) {
+    if (_intervals.empty()) return {s_ns, 0};
+    const StampInterval &last = _intervals.back();
+    if (s_ns > last.s_hi) {
+      Emit(StampEventType::Extrapolated, s_ns - last.s_hi);
+      return {s_ns + last.o_hi, last.k};
+    }
+    const StampInterval &first = _intervals.front();
+    if (!first.lo_unbounded && s_ns <= first.s_lo) {
+      Emit(StampEventType::HistoryMiss, first.s_lo - s_ns);
+      return {s_ns + first.o_lo, first.k};
+    }
+    // First interval whose s_hi >= s_ns.
+    auto it = std::lower_bound(
+        _intervals.begin(), _intervals.end(), s_ns,
+        [](const StampInterval &iv, int64_t s) { return iv.s_hi < s; });
+    return {Eval(*it, s_ns), it->k};
+  }
+
+  // False when s_eff lies before s_min of the current episode (only set after
+  // an episode change); such outputs must be dropped. Counts EpisodeDrop.
+  bool Admit(int64_t s_eff_ns) {
+    if (!_has_s_min || s_eff_ns >= _s_min) return true;
+    Emit(StampEventType::EpisodeDrop, _s_min - s_eff_ns);
+    return false;
+  }
+
+  // Records a stamp that was actually emitted (keeps the maximum).
+  void NotePublished(int64_t stamp_ns) {
+    if (!_have_published || stamp_ns > _t_old) _t_old = stamp_ns;
+    _have_published = true;
+  }
+
+  // Per-publisher monotonic guard: returns the stamp to publish.
+  int64_t CheckMonotonic(uint32_t publisher_id, int64_t stamp_ns) {
+    auto it = _last_stamp.find(publisher_id);
+    if (it == _last_stamp.end()) {
+      _last_stamp[publisher_id] = stamp_ns;
+      return stamp_ns;
+    }
+    if (stamp_ns <= it->second) {
+      Emit(StampEventType::NonMono, stamp_ns - it->second);
+      stamp_ns = it->second + 1;
+    }
+    it->second = stamp_ns;
+    return stamp_ns;
+  }
+
+  std::vector<StampEvent> DrainEvents() {
+    std::vector<StampEvent> out;
+    out.swap(_events);
+    return out;
+  }
+
+  std::vector<StampInterval> DrainNewIntervals() {
+    std::vector<StampInterval> out;
+    out.swap(_new_intervals);
+    return out;
+  }
+
+private:
+  static constexpr int64_t kWallJumpNs = 5'000'000;
+
+  static int64_t Eval(const StampInterval &iv, int64_t s) {
+    if (iv.lo_unbounded || iv.o_hi == iv.o_lo) return s + iv.o_lo;
+    const __int128 num = static_cast<__int128>(iv.o_hi - iv.o_lo) * (s - iv.s_lo);
+    const __int128 add = stamp_clock_detail::FloorDiv(num, iv.s_hi - iv.s_lo);
+    return static_cast<int64_t>(s + iv.o_lo + add);
+  }
+
+  void SetContext(uint32_t episode, uint64_t frame, int64_t s_ns, int64_t mono_ns) {
+    _ctx_episode = episode;
+    _ctx_frame = frame;
+    _ctx_s = s_ns;
+    _ctx_mono = mono_ns;
+  }
+
+  void Emit(StampEventType type, int64_t value) {
+    _events.push_back({type, ++_seq, _ctx_mono, _ctx_episode, _ctx_frame, _ctx_s, value});
+  }
+
+  void Push(uint64_t frame, int64_t s_lo, int64_t s_hi, int64_t o_lo, int64_t o_hi,
+            bool unbounded) {
+    StampInterval iv{_run_id, _episode, _next_k++, frame, s_lo, s_hi, o_lo, o_hi, unbounded};
+    _intervals.push_back(iv);
+    _new_intervals.push_back(iv);
+    // Keep at least history_ns of simulation time (and always one interval).
+    while (_intervals.size() > 1 && _intervals[1].s_lo < s_hi - _cfg.history_ns)
+      _intervals.pop_front();
+  }
+
+  StampClockConfig _cfg;
+  uint64_t _run_id;
+  std::deque<StampInterval> _intervals;
+  std::vector<StampInterval> _new_intervals;
+  std::vector<StampEvent> _events;
+  std::map<uint32_t, int64_t> _last_stamp;
+  uint64_t _seq = 0;
+  uint64_t _next_k = 0;
+  uint32_t _episode = 0;
+  bool _had_episode = false;
+  bool _have_prev = false;
+  int64_t _prev_real = 0, _prev_mono = 0;
+  bool _have_published = false;
+  int64_t _t_old = 0;
+  bool _has_s_min = false;
+  int64_t _s_min = 0;
+  uint32_t _ctx_episode = 0;
+  uint64_t _ctx_frame = 0;
+  int64_t _ctx_s = 0, _ctx_mono = 0;
+};
+
+} // namespace ros2
+} // namespace carla
