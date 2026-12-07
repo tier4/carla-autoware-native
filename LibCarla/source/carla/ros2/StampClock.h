@@ -13,23 +13,31 @@
 // offset only ever jumps forward; otherwise it slews at a bounded rate.
 // Header only; depends on neither the game engine nor ROS.
 //
-// Input domain:
-//   - OnTick's s_ns, real_ns, mono_ns and the times given to Lookup, Admit,
-//     NotePublished and CheckMonotonic lie in [-2^62, 2^62] ns. Values outside
-//     are clamped to that range before use (no event is raised).
-//   - Config time fields (step, max_drift, deadband, history, back, quantum)
-//     lie in [0, 2^40] ns and slew_ppm in [0, 1e6). ParseStampClockArgs
-//     rejects values outside; the constructor clamps them.
-// Within the domain an offset (real - s) lies in [-2^63, 2^63], so it fits
-// int64 except for the single value +2^63, and every intermediate sum is far
-// below 2^127. All arithmetic is done in 128 bit; values are narrowed to
-// int64 only where they are stored or returned (offsets, stamps, event
-// values), saturating to INT64_MIN / INT64_MAX there (no wraparound, no
-// undefined behaviour). Saturation can only occur for stamps/offsets of
-// magnitude ~2^63, which the caller's ROS second range check rejects anyway.
-// One consequence: after an episode change the guarantee
-// Lookup(s_min) >= T_old + quantum holds whenever the required offset
-// T_old + quantum - s_min fits int64 (always so for |times| <= 2^61).
+// Input domain (values outside are clamped to the nearest bound before use;
+// no event is raised):
+//   - simulation time (OnTick's s_ns, Lookup's and Admit's s): [-2^52, 2^52] ns
+//     (about +-52 days).
+//   - wall and monotonic time (OnTick's real_ns, mono_ns): [0, 2^62] ns.
+//   - output stamps (NotePublished, CheckMonotonic) are NOT clamped; the whole
+//     int64 range is accepted as is.
+//   - config durations (step, max_drift, deadband, history, back, quantum):
+//     [0, 2^40] ns; slew_ppm: [0, 1e6). ParseStampClockArgs rejects values
+//     outside; the constructor clamps them.
+//
+// Why nothing saturates for inputs produced by this class: an offset is
+// o = real - s (a jump sets it to exactly that, a slew moves it towards that
+// value without passing it), so o is in [-2^52, 2^62 + 2^52]. A stamp
+// P = s + o is at most 2^62 + 2^53, well below 2^63. After an episode change
+// o_0 = max(real - s, T_old + q - s_min) with s_min = s_0 - back >= -2^52 - 2^40
+// and q <= 2^40, so o_0 <= T_old + 2^53; this is below 2^63 whenever
+// T_old < 2^63 - 2^53, which holds for every stamp this class returns
+// (<= 2^62 + 2^53). Products such as (o_hi - o_lo) * (s - s_lo) reach about
+// 2^115 and are computed in __int128. Everything is evaluated in 128 bit and
+// narrowed to int64 only when stored or returned. The remaining saturation
+// (Sat) is a safety net that only triggers for a foreign T_old passed to
+// NotePublished that is within 2^53 of INT64_MAX (or for event values); it
+// prevents undefined behaviour but then the episode lower bound is not
+// guaranteed.
 
 #pragma once
 
@@ -74,11 +82,15 @@ inline bool ParseInt(const std::string &text, int64_t *out) {
   return true;
 }
 
-constexpr int64_t kTimeDomain = int64_t(1) << 62;
+constexpr int64_t kSimDomain = int64_t(1) << 52;
+constexpr int64_t kWallDomain = int64_t(1) << 62;
 constexpr int64_t kCfgMax = int64_t(1) << 40;
 
-inline int64_t ClampTime(int64_t v) {
-  return v > kTimeDomain ? kTimeDomain : (v < -kTimeDomain ? -kTimeDomain : v);
+inline int64_t ClampSim(int64_t v) {
+  return v > kSimDomain ? kSimDomain : (v < -kSimDomain ? -kSimDomain : v);
+}
+inline int64_t ClampWall(int64_t v) {
+  return v > kWallDomain ? kWallDomain : (v < 0 ? 0 : v);
 }
 inline int64_t ClampCfg(int64_t v) { return v < 0 ? 0 : (v > kCfgMax ? kCfgMax : v); }
 
@@ -219,9 +231,9 @@ public:
   // advance and no interval was created).
   const StampInterval &OnTick(uint32_t episode, uint64_t frame, int64_t s_ns,
                               int64_t real_ns, int64_t mono_ns) {
-    s_ns = stamp_clock_detail::ClampTime(s_ns);
-    real_ns = stamp_clock_detail::ClampTime(real_ns);
-    mono_ns = stamp_clock_detail::ClampTime(mono_ns);
+    s_ns = stamp_clock_detail::ClampSim(s_ns);
+    real_ns = stamp_clock_detail::ClampWall(real_ns);
+    mono_ns = stamp_clock_detail::ClampWall(mono_ns);
     // 1. wall-clock health: real and monotonic clocks must advance alike.
     if (_have_prev) {
       const __int128 d128 = (static_cast<__int128>(real_ns) - _prev_real) -
@@ -299,7 +311,7 @@ public:
 
   // Maps s to a stamp using the stored intervals of the current episode.
   StampLookup Lookup(int64_t s_ns) {
-    s_ns = stamp_clock_detail::ClampTime(s_ns);
+    s_ns = stamp_clock_detail::ClampSim(s_ns);
     if (_intervals.empty()) return {s_ns, 0};
     const StampInterval &last = _intervals.back();
     if (s_ns > last.s_hi) {
@@ -323,7 +335,7 @@ public:
   // False when s_eff lies before s_min of the current episode (only set after
   // an episode change); such outputs must be dropped. Counts EpisodeDrop.
   bool Admit(int64_t s_eff_ns) {
-    s_eff_ns = stamp_clock_detail::ClampTime(s_eff_ns);
+    s_eff_ns = stamp_clock_detail::ClampSim(s_eff_ns);
     if (!_has_s_min || s_eff_ns >= _s_min) return true;
     Emit(StampEventType::EpisodeDrop,
          stamp_clock_detail::Sat(static_cast<__int128>(_s_min) - s_eff_ns));
@@ -332,14 +344,12 @@ public:
 
   // Records a stamp that was actually emitted (keeps the maximum).
   void NotePublished(int64_t stamp_ns) {
-    stamp_ns = stamp_clock_detail::ClampTime(stamp_ns);
     if (!_have_published || stamp_ns > _t_old) _t_old = stamp_ns;
     _have_published = true;
   }
 
   // Per-publisher monotonic guard: returns the stamp to publish.
   int64_t CheckMonotonic(uint32_t publisher_id, int64_t stamp_ns) {
-    stamp_ns = stamp_clock_detail::ClampTime(stamp_ns);
     auto it = _last_stamp.find(publisher_id);
     if (it == _last_stamp.end()) {
       _last_stamp[publisher_id] = stamp_ns;
@@ -348,7 +358,8 @@ public:
     if (stamp_ns <= it->second) {
       Emit(StampEventType::NonMono,
            stamp_clock_detail::Sat(static_cast<__int128>(stamp_ns) - it->second));
-      stamp_ns = it->second + 1;
+      // +1 in 128 bit; saturates at INT64_MAX (still reported as NonMono).
+      stamp_ns = stamp_clock_detail::Sat(static_cast<__int128>(it->second) + 1);
     }
     it->second = stamp_ns;
     return stamp_ns;
