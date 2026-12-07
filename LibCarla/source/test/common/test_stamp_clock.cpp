@@ -17,6 +17,7 @@ using namespace carla::ros2;
 namespace {
 
 constexpr int64_t kMs = 1'000'000;
+constexpr int64_t kDomain = int64_t(1) << 62;  // documented input domain
 constexpr int64_t kW0 = 1'700'000'000'000'000'000;  // an arbitrary wall time
 
 StampClockConfig WallConfig() {
@@ -279,21 +280,22 @@ TEST(StampClock, Int64RangeNearEpoch) {
   EXPECT_EQ(c.Lookup(s1).stamp_ns, s1 + iv.o_hi);
   // Product (o_hi-o_lo)*(s-s_lo) is small here; check a large ds stays exact.
   StampClock d(WallConfig(), 1);
-  d.OnTick(1, 0, 0, w0, 0);
-  const int64_t big = 7'000'000'000'000'000'000;  // ~7e18 ns
-  d.OnTick(1, 1, big, big + w0 - 10 * kMs, 1);
-  // |Delta| clamped to 1000 ppm * 7e18 = 7e15, e = 10 ms -> -10 ms.
+  const int64_t w1 = 100'000'000'000'000'000;
+  d.OnTick(1, 0, 0, w1, 0);
+  const int64_t big = 4'000'000'000'000'000'000;  // ~4e18 ns, inside the domain
+  d.OnTick(1, 1, big, big + w1 - 10 * kMs, 1);
+  // |Delta| limit is 1000 ppm * 4e18 = 4e15, e = 10 ms -> -10 ms.
   const auto ivs2 = d.DrainNewIntervals();
   ASSERT_FALSE(ivs2.empty());
   const auto iv2 = ivs2.back();
   ASSERT_EQ(iv2.o_hi - iv2.o_lo, -10 * kMs);
-  // s - s_lo = 7e18 / 2 ; (-1e7) * 3.5e18 overflows int64 but not 128 bit.
+  // s - s_lo = 4e18 / 2 ; (-1e7) * 2e18 overflows int64 but not 128 bit.
   EXPECT_EQ(d.Lookup(big / 2).stamp_ns, big / 2 + iv2.o_lo - 5 * kMs);
 }
 
 TEST(StampClock, IntermediateSumsAreWidenedBeforeNarrowing) {
   // The mapped value fits int64 but s + o_lo (an intermediate) does not.
-  const int64_t M = std::numeric_limits<int64_t>::max();
+  const int64_t M = kDomain;
   StampClock c(WallConfig(), 1);
   c.OnTick(1, 0, 0, M - 25 * kMs + 500, 0);
   const int64_t s1 = 25 * kMs;
@@ -304,14 +306,88 @@ TEST(StampClock, IntermediateSumsAreWidenedBeforeNarrowing) {
   EXPECT_EQ(c.Lookup(s1 - 1).stamp_ns, M - 24'501);  // interpolation floors to -25000
 }
 
-TEST(StampClock, OutOfRangeResultSaturatesWithoutUB) {
-  const int64_t M = std::numeric_limits<int64_t>::max();
+TEST(StampClock, LookupInputBeyondDomainIsClamped) {
   StampClock c(WallConfig(), 1);
-  c.OnTick(1, 0, 0, M - 5, 0);
-  // A stamp beyond int64 clamps to INT64_MAX (no wraparound).
-  EXPECT_EQ(c.Lookup(0).stamp_ns, M - 5);
-  const auto l = c.Lookup(1000);  // extrapolated, true value M + 995
-  EXPECT_EQ(l.stamp_ns, M);
+  c.OnTick(1, 0, kDomain, kDomain, 0);  // offset 0
+  // Extrapolating far beyond the domain: Lookup clamps its input to 2^62.
+  EXPECT_EQ(c.Lookup(std::numeric_limits<int64_t>::max()).stamp_ns, kDomain);
+  // A stamp that stays within int64 beyond the domain is exact.
+  EXPECT_EQ(c.Lookup(kDomain - 1).stamp_ns, kDomain - 1);
+}
+
+TEST(StampClock, EpisodeLowerBoundHoldsAtDomainEdge) {
+  auto cfg = WallConfig();
+  cfg.back_ns = 1;
+  StampClock c(cfg, 1);
+  c.OnTick(1, 0, 0, kW0, 0);
+  const int64_t t_old = kDomain / 2;
+  c.NotePublished(t_old);
+  // s = INT64_MIN is outside the domain and is clamped to -2^62.
+  c.OnTick(2, 1, std::numeric_limits<int64_t>::min(), 0, 1);
+  EXPECT_GE(c.Lookup(-kDomain).stamp_ns, t_old + cfg.quantum_ns);
+  EXPECT_GE(c.Lookup(std::numeric_limits<int64_t>::min()).stamp_ns, t_old + cfg.quantum_ns);
+  EXPECT_TRUE(c.Admit(std::numeric_limits<int64_t>::min()));  // clamped, >= s_min
+}
+
+TEST(StampClock, SlewIsCorrectAtDomainEdge) {
+  auto cfg = WallConfig();
+  cfg.slew_ppm = 999'999;
+  StampClock c(cfg, 1);
+  c.OnTick(1, 0, -kDomain, -kDomain / 2, 0);
+  // o = 2^61; e_before = 3 * 2^61 is within the slew limit -> offset reaches
+  // exactly the value that maps s_1 to the wall (0).
+  const auto iv = c.OnTick(1, 1, kDomain, 0, 1);
+  EXPECT_EQ(iv.o_hi, -kDomain);
+  EXPECT_EQ(c.Lookup(kDomain).stamp_ns, 0);
+  // Out-of-domain inputs are clamped to the edge, not wrapped.
+  StampClock d(cfg, 1);
+  d.OnTick(1, 0, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min() / 2, 0);
+  const auto iv2 = d.OnTick(1, 1, std::numeric_limits<int64_t>::max(), 0, 1);
+  EXPECT_EQ(iv2.s_lo, -kDomain);
+  EXPECT_EQ(iv2.s_hi, kDomain);
+  EXPECT_EQ(d.Lookup(std::numeric_limits<int64_t>::max()).stamp_ns, 0);
+}
+
+TEST(StampClock, MonotonicAndHistoryAtDomainEdge) {
+  StampClock c(WallConfig(), 1);
+  EXPECT_EQ(c.CheckMonotonic(1, std::numeric_limits<int64_t>::max()), kDomain);
+  EXPECT_EQ(c.CheckMonotonic(1, 5), kDomain + 1);  // no overflow of +1
+  // History trimming near the lower edge.
+  c.OnTick(1, 0, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min(), 0);
+  for (int i = 1; i < 200; ++i)
+    c.OnTick(1, i, -kDomain + i * 25 * kMs, -kDomain + i * 25 * kMs, i * 25 * kMs);
+  EXPECT_EQ(c.Lookup(-kDomain + 199 * 25 * kMs).k, 199u);
+}
+
+TEST(StampClock, ConstructorClampsConfig) {
+  StampClockConfig cfg = WallConfig();
+  cfg.step_ns = -5;
+  cfg.slew_ppm = 5'000'000;
+  cfg.history_ns = std::numeric_limits<int64_t>::max();
+  cfg.back_ns = std::numeric_limits<int64_t>::max();
+  cfg.quantum_ns = std::numeric_limits<int64_t>::max();
+  StampClock c(cfg, 1);
+  c.OnTick(1, 0, 0, kW0, 0);
+  c.NotePublished(kW0);
+  c.OnTick(2, 1, 1'000'000'000, kW0, 1);  // must not overflow with clamped config
+  EXPECT_GE(c.Lookup(1'000'000'000).stamp_ns, kW0);
+}
+
+TEST(StampClock, ParseArgsEnforcesTimeUpperBound) {
+  std::string err;
+  std::vector<std::string> ign;
+  const std::vector<std::string> base = {"-ros2-stamp-clock=wall", "-ros2-stamp-log-dir=/x"};
+  auto with = [&](const std::string& a) {
+    auto v = base;
+    v.push_back(a);
+    return ParseStampClockArgs(v, &err, &ign);
+  };
+  EXPECT_TRUE(with("-ros2-stamp-step-ms=1099511"));
+  EXPECT_FALSE(with("-ros2-stamp-step-ms=1099512"));
+  EXPECT_TRUE(with("-ros2-stamp-max-drift-ms=1099511"));
+  EXPECT_FALSE(with("-ros2-stamp-max-drift-ms=1099512"));
+  EXPECT_TRUE(with("-ros2-stamp-deadband-us=1099511627"));
+  EXPECT_FALSE(with("-ros2-stamp-deadband-us=1099511628"));
 }
 
 TEST(StampClock, ParseArgsRejectsBadValues) {

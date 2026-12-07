@@ -13,12 +13,23 @@
 // offset only ever jumps forward; otherwise it slews at a bounded rate.
 // Header only; depends on neither the game engine nor ROS.
 //
-// Arithmetic: every sum or difference of times and offsets is evaluated in
-// 128 bit and narrowed to int64 only for the final value. A result that does
-// not fit int64 saturates to INT64_MIN / INT64_MAX (no wraparound, no
-// undefined behaviour); no event is raised, because such values are far
-// outside any real wall time and are rejected by the caller's ROS second
-// range check.
+// Input domain:
+//   - OnTick's s_ns, real_ns, mono_ns and the times given to Lookup, Admit,
+//     NotePublished and CheckMonotonic lie in [-2^62, 2^62] ns. Values outside
+//     are clamped to that range before use (no event is raised).
+//   - Config time fields (step, max_drift, deadband, history, back, quantum)
+//     lie in [0, 2^40] ns and slew_ppm in [0, 1e6). ParseStampClockArgs
+//     rejects values outside; the constructor clamps them.
+// Within the domain an offset (real - s) lies in [-2^63, 2^63], so it fits
+// int64 except for the single value +2^63, and every intermediate sum is far
+// below 2^127. All arithmetic is done in 128 bit; values are narrowed to
+// int64 only where they are stored or returned (offsets, stamps, event
+// values), saturating to INT64_MIN / INT64_MAX there (no wraparound, no
+// undefined behaviour). Saturation can only occur for stamps/offsets of
+// magnitude ~2^63, which the caller's ROS second range check rejects anyway.
+// One consequence: after an episode change the guarantee
+// Lookup(s_min) >= T_old + quantum holds whenever the required offset
+// T_old + quantum - s_min fits int64 (always so for |times| <= 2^61).
 
 #pragma once
 
@@ -63,6 +74,14 @@ inline bool ParseInt(const std::string &text, int64_t *out) {
   return true;
 }
 
+constexpr int64_t kTimeDomain = int64_t(1) << 62;
+constexpr int64_t kCfgMax = int64_t(1) << 40;
+
+inline int64_t ClampTime(int64_t v) {
+  return v > kTimeDomain ? kTimeDomain : (v < -kTimeDomain ? -kTimeDomain : v);
+}
+inline int64_t ClampCfg(int64_t v) { return v < 0 ? 0 : (v > kCfgMax ? kCfgMax : v); }
+
 inline int64_t Sat(__int128 v) {
   constexpr __int128 hi = std::numeric_limits<int64_t>::max();
   constexpr __int128 lo = std::numeric_limits<int64_t>::min();
@@ -88,7 +107,9 @@ ParseStampClockArgs(const std::vector<std::string> &args, std::string *error,
                     std::vector<std::string> *ignored) {
   using stamp_clock_detail::ParseInt;
   static const std::string prefix = "-ros2-stamp-";
-  constexpr int64_t kMaxMs = 86'400'000; // one day, keeps ns conversion in range
+  // 2^40 ns expressed in each unit, rounded down.
+  constexpr int64_t kMaxMs = stamp_clock_detail::kCfgMax / 1'000'000;
+  constexpr int64_t kMaxUs = stamp_clock_detail::kCfgMax / 1000;
   StampClockConfig cfg;
   std::vector<std::string> tuning;
   bool wall = false;
@@ -125,7 +146,7 @@ ParseStampClockArgs(const std::vector<std::string> &args, std::string *error,
       if (n < 0 || n > kMaxMs) return fail("max-drift-ms out of range: " + arg);
       cfg.max_drift_ns = n * 1'000'000;
     } else if (key == "deadband-us") {
-      if (n < 0 || n > kMaxMs * 1000) return fail("deadband-us out of range: " + arg);
+      if (n < 0 || n > kMaxUs) return fail("deadband-us out of range: " + arg);
       cfg.deadband_ns = n * 1000;
     } else {
       return fail("unknown option: " + arg);
@@ -182,13 +203,25 @@ struct StampLookup {
 class StampClock {
 public:
   StampClock(StampClockConfig config, uint64_t run_id)
-      : _cfg(std::move(config)), _run_id(run_id) {}
+      : _cfg(std::move(config)), _run_id(run_id) {
+    using stamp_clock_detail::ClampCfg;
+    _cfg.slew_ppm = std::max<int64_t>(0, std::min<int64_t>(_cfg.slew_ppm, 999'999));
+    _cfg.step_ns = ClampCfg(_cfg.step_ns);
+    _cfg.max_drift_ns = ClampCfg(_cfg.max_drift_ns);
+    _cfg.deadband_ns = ClampCfg(_cfg.deadband_ns);
+    _cfg.history_ns = ClampCfg(_cfg.history_ns);
+    _cfg.back_ns = ClampCfg(_cfg.back_ns);
+    _cfg.quantum_ns = ClampCfg(_cfg.quantum_ns);
+  }
 
   // Called once per tick, right after simulation time advanced to s_ns.
   // Returns the interval of this tick (the latest one if the tick did not
   // advance and no interval was created).
   const StampInterval &OnTick(uint32_t episode, uint64_t frame, int64_t s_ns,
                               int64_t real_ns, int64_t mono_ns) {
+    s_ns = stamp_clock_detail::ClampTime(s_ns);
+    real_ns = stamp_clock_detail::ClampTime(real_ns);
+    mono_ns = stamp_clock_detail::ClampTime(mono_ns);
     // 1. wall-clock health: real and monotonic clocks must advance alike.
     if (_have_prev) {
       const __int128 d128 = (static_cast<__int128>(real_ns) - _prev_real) -
@@ -214,7 +247,7 @@ public:
       const int64_t base = stamp_clock_detail::Sat(static_cast<__int128>(real_ns) - s_ns);
       int64_t o0 = base;
       if (!first_ever) {
-        _s_min = s_ns - _cfg.back_ns;
+        _s_min = stamp_clock_detail::Sat(static_cast<__int128>(s_ns) - _cfg.back_ns);
         _has_s_min = true;
         if (_have_published) {
           const __int128 want = static_cast<__int128>(_t_old) + _cfg.quantum_ns - _s_min;
@@ -266,6 +299,7 @@ public:
 
   // Maps s to a stamp using the stored intervals of the current episode.
   StampLookup Lookup(int64_t s_ns) {
+    s_ns = stamp_clock_detail::ClampTime(s_ns);
     if (_intervals.empty()) return {s_ns, 0};
     const StampInterval &last = _intervals.back();
     if (s_ns > last.s_hi) {
@@ -289,6 +323,7 @@ public:
   // False when s_eff lies before s_min of the current episode (only set after
   // an episode change); such outputs must be dropped. Counts EpisodeDrop.
   bool Admit(int64_t s_eff_ns) {
+    s_eff_ns = stamp_clock_detail::ClampTime(s_eff_ns);
     if (!_has_s_min || s_eff_ns >= _s_min) return true;
     Emit(StampEventType::EpisodeDrop,
          stamp_clock_detail::Sat(static_cast<__int128>(_s_min) - s_eff_ns));
@@ -297,12 +332,14 @@ public:
 
   // Records a stamp that was actually emitted (keeps the maximum).
   void NotePublished(int64_t stamp_ns) {
+    stamp_ns = stamp_clock_detail::ClampTime(stamp_ns);
     if (!_have_published || stamp_ns > _t_old) _t_old = stamp_ns;
     _have_published = true;
   }
 
   // Per-publisher monotonic guard: returns the stamp to publish.
   int64_t CheckMonotonic(uint32_t publisher_id, int64_t stamp_ns) {
+    stamp_ns = stamp_clock_detail::ClampTime(stamp_ns);
     auto it = _last_stamp.find(publisher_id);
     if (it == _last_stamp.end()) {
       _last_stamp[publisher_id] = stamp_ns;
@@ -359,7 +396,8 @@ private:
     _intervals.push_back(iv);
     _new_intervals.push_back(iv);
     // Keep at least history_ns of simulation time (and always one interval).
-    while (_intervals.size() > 1 && _intervals[1].s_lo < s_hi - _cfg.history_ns)
+    while (_intervals.size() > 1 && static_cast<__int128>(_intervals[1].s_lo) <
+               static_cast<__int128>(s_hi) - _cfg.history_ns)
       _intervals.pop_front();
   }
 
