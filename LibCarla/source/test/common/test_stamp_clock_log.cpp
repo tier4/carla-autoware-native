@@ -73,7 +73,7 @@ std::vector<KV> ReadLines(const fs::path &path) {
   return out;
 }
 
-struct Fixture : ::testing::Test {
+struct StampClockLogTest : ::testing::Test {
   std::string dir;
   fs::path root;
   void SetUp() override {
@@ -94,7 +94,7 @@ StampInterval MakeInterval() {
 
 } // namespace
 
-TEST_F(Fixture, WritesKeyValueLines) {
+TEST_F(StampClockLogTest, WritesKeyValueLines) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 77)) << log.error();
   log.WriteEvent({StampEventType::TickNonAdvance, 1, 111, 2, 1000, 200, -5});
@@ -166,7 +166,7 @@ TEST_F(Fixture, WritesKeyValueLines) {
   EXPECT_EQ(fn[0]["captures_lidar_front"], "1");
 }
 
-TEST_F(Fixture, AllEventTypeNames) {
+TEST_F(StampClockLogTest, AllEventTypeNames) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 1));
   const StampEventType types[] = {
@@ -184,7 +184,7 @@ TEST_F(Fixture, AllEventTypeNames) {
   EXPECT_STREQ(StampEventTypeName(StampEventType::WallJump), "wall_jump");
 }
 
-TEST_F(Fixture, EventsAreFlushedImmediately) {
+TEST_F(StampClockLogTest, EventsAreFlushedImmediately) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 5));
   log.WriteEvent({StampEventType::Jump, 1, 10, 0, 1, 2, 3});
@@ -193,7 +193,7 @@ TEST_F(Fixture, EventsAreFlushedImmediately) {
   EXPECT_EQ(ReadLines(dir + "/events.log").size(), 2u);
 }
 
-TEST_F(Fixture, FinalCountsMatchWrites) {
+TEST_F(StampClockLogTest, FinalCountsMatchWrites) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 5));
   std::map<std::string, uint64_t> counts, caps;
@@ -235,7 +235,7 @@ TEST_F(Fixture, FinalCountsMatchWrites) {
   EXPECT_EQ(fn[0]["last_event_seq"], "6");
 }
 
-TEST_F(Fixture, OpenRefusesExistingFiles) {
+TEST_F(StampClockLogTest, OpenRefusesExistingFiles) {
   for (const char *n : {"events.log", "ticks.log", "captures.log", "final"}) {
     const std::string path = dir + "/" + n;
     { std::ofstream(path, std::ios::binary) << "run_id=1\n"; }
@@ -263,7 +263,7 @@ TEST_F(Fixture, OpenRefusesExistingFiles) {
   }
 }
 
-TEST_F(Fixture, OpenRefusesDanglingSymlinkAndCleansOnlyItsOwnFiles) {
+TEST_F(StampClockLogTest, OpenRefusesDanglingSymlinkAndCleansOnlyItsOwnFiles) {
   for (const char *n : {"events.log", "ticks.log", "captures.log", "final"}) {
     std::error_code ec;
     fs::create_symlink(dir + "/missing_target", dir + "/" + n, ec);
@@ -284,7 +284,7 @@ TEST_F(Fixture, OpenRefusesDanglingSymlinkAndCleansOnlyItsOwnFiles) {
   }
 }
 
-TEST_F(Fixture, WriterReportsIoError) {
+TEST_F(StampClockLogTest, WriterReportsIoError) {
   StampClockLog log;
   EXPECT_FALSE(log.Open(dir + "/does/not/exist", 1));
   EXPECT_FALSE(log.ok());
@@ -297,7 +297,7 @@ TEST_F(Fixture, WriterReportsIoError) {
   EXPECT_FALSE(log.ok());
 }
 
-TEST_F(Fixture, FirstErrorIsKept) {
+TEST_F(StampClockLogTest, FirstErrorIsKept) {
   StampClockLog log;
   EXPECT_FALSE(log.Open(dir + "/nope", 1));
   const std::string first = log.error();
@@ -305,14 +305,14 @@ TEST_F(Fixture, FirstErrorIsKept) {
   EXPECT_EQ(log.error(), first);
 }
 
-TEST_F(Fixture, WriteBeforeOpenIsIgnored) {
+TEST_F(StampClockLogTest, WriteBeforeOpenIsIgnored) {
   StampClockLog log;
   log.WriteEvent({StampEventType::Jump, 1, 0, 0, 0, 0, 0});
   log.WriteFinal(FinalRecord{});
   EXPECT_TRUE(log.ok());  // nothing was attempted
 }
 
-TEST_F(Fixture, TicksAndCapturesAreVisibleBeforeFinal) {
+TEST_F(StampClockLogTest, TicksAndCapturesAreVisibleBeforeFinal) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 5));
   log.WriteTick(1, 0, 1, 2, 3, 4, MakeInterval());
@@ -324,7 +324,7 @@ TEST_F(Fixture, TicksAndCapturesAreVisibleBeforeFinal) {
   EXPECT_FALSE(fs::exists(dir + "/final"));
 }
 
-TEST_F(Fixture, FinalRunIdMismatchIsAnErrorAndWritesNoFinal) {
+TEST_F(StampClockLogTest, FinalRunIdMismatchIsAnErrorAndWritesNoFinal) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 3));
   log.WriteFinal(FinalRecord{});  // run_id 0 != 3
@@ -333,7 +333,7 @@ TEST_F(Fixture, FinalRunIdMismatchIsAnErrorAndWritesNoFinal) {
   EXPECT_FALSE(fs::exists(dir + "/final"));
 }
 
-TEST_F(Fixture, InvalidLidarNameIsAnError) {
+TEST_F(StampClockLogTest, InvalidLidarNameIsAnError) {
   for (const char *bad : {"lidar front", "lidar=front", "", "a/b", "caf\xc3\xa9"}) {
     {
       StampClockLog log;
@@ -349,7 +349,7 @@ TEST_F(Fixture, InvalidLidarNameIsAnError) {
   }
 }
 
-TEST_F(Fixture, InvalidFinalKeysAreAnErrorAndWriteNoFinal) {
+TEST_F(StampClockLogTest, InvalidFinalKeysAreAnErrorAndWriteNoFinal) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 1));
   FinalRecord f;
@@ -361,7 +361,7 @@ TEST_F(Fixture, InvalidFinalKeysAreAnErrorAndWriteNoFinal) {
 }
 
 #ifndef NO_SEAM
-TEST_F(Fixture, FinalWriteFailureLeavesNoFinal) {
+TEST_F(StampClockLogTest, FinalWriteFailureLeavesNoFinal) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 1));
   log.SetFinalWriteFaultForTest([] { return true; });
@@ -375,7 +375,7 @@ TEST_F(Fixture, FinalWriteFailureLeavesNoFinal) {
     EXPECT_NE(e.path().filename().string().rfind("final", 0), 0u) << e.path();
 }
 
-TEST_F(Fixture, FinalIsNotOverwrittenWhenItAppearsLate) {
+TEST_F(StampClockLogTest, FinalIsNotOverwrittenWhenItAppearsLate) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 1));
   { std::ofstream(dir + "/final", std::ios::binary) << "other\n"; }
