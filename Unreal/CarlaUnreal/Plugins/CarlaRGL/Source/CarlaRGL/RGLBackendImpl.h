@@ -48,6 +48,19 @@ struct FRGLSession
     TArray<rgl_mat3x4f> RayTransforms;
     TArray<int32> RingIds;
     TArray<rgl_vec2f> RayRanges;  // per-ray range (min,max) in meters; empty = uniform
+
+    // ---- Range-dependent return probability (rgl.RangeDropout; empty = disabled) ----
+    // Keep probability S(r): 1 up to DropoutRangeM[0], piecewise linear through (DropoutRangeM[i], DropoutKeep[i]),
+    // constant after the last breakpoint. Every scan each ray draws a maximum range R with P(R >= r) = S(r).
+    TArray<float> DropoutRangeM;
+    TArray<float> DropoutKeep;
+    TArray<rgl_vec2f> ScanRanges;      // per-scan (min,max) actually sent to RGL when dropout is active
+    FString DropoutSpecApplied;        // CVar value this session was configured from
+    bool bDropoutConfigured = false;
+    bool bDropoutRestorePending = false;   // the static ranges could not be restored yet
+    uint64 DropoutRngState = 0x9E3779B97F4A7C15ull;
+    float UniformMinRangeM = 0.0f;
+    float UniformMaxRangeM = 0.0f;
     TArray<int8> RayMask;  // per-ray mask (1=enabled, 0=masked); empty = no mask
 
     // ---- Cache state ----

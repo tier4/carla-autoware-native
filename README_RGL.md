@@ -427,6 +427,24 @@ Measured on the Shipping package (`check_dynamic_actor_visibility.py`, same bina
 Tick-cost impact (7 walkers + 3 vehicles + 1 RGL lidar, 20 Hz sync, world.tick() wall
 time): +11.4% median vs skeletal OFF (within the +20% budget).
 
+## Range-dependent returns (optional)
+
+RGL returns every ray that hits within the sensor's range, so far surfaces give more points
+than a real lidar, whose returns thin out with range. `rgl.RangeDropout`
+(`-rgl-range-dropout=`, empty = off, the default) gives each ray a keep probability that
+falls with range:
+
+```
+-rgl-range-dropout="Pandar128=30:1.0,50:0.6,80:0.2;QT128=20:1.0,40:0.5"
+```
+
+Each entry is `<model substring>=<range_m>:<keep>,...`; the first entry whose substring
+occurs in `rgl_lidar_model_name` applies (`*` matches every model). The keep probability is
+1 below the first breakpoint, linear between breakpoints and constant after the last one.
+Ranges must be non-negative and increase, and keep values must lie in [0, 1] and not increase; a malformed entry disables the model for that sensor with a warning. The drops are random per sensor and not repeatable between runs. Each scan draws a
+maximum range per ray, so a dropped ray returns nothing beyond it. The curve has to be
+fitted to the real sensor; no default curve is provided.
+
 ## World Partition maps
 
 On World Partition maps (for example Town15), Unreal Engine loads the map in cells around streaming sources, and the RGL scene follows what is loaded. Static meshes retain their sensor-sphere selection and leave the scene when their cell unloads. What is not loaded is not in the RGL scene, just as it is not in the physics scene that `ray_cast` lidars trace. To see an area, get it loaded (see below). On maps without World Partition (for example Town10HD_Opt), non-Static parts are still registered at any distance: the distance selection of non-Static parts described below applies to World Partition maps only.

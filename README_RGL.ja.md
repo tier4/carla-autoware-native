@@ -408,6 +408,21 @@ Shipping の package で測った値 (`check_dynamic_actor_visibility.py`、同�
 tick の費用への影響 (歩行者 7 + 車両 3 + RGL の LiDAR 1、20 Hz の同期、world.tick() の
 wall 時間): skeletal OFF に比べて中央値で +11.4% (予算 +20% の内)。
 
+## 距離に応じた返りの間引き (任意)
+
+RGL は、センサーの range 内で当たった ray をすべて返す。実際の LiDAR は遠いほど返りが減るので、遠い面では
+実機より点が多くなる。`rgl.RangeDropout` (`-rgl-range-dropout=`、空 = 無効、既定) を指定すると、ray ごとに、
+距離とともに下がる確率で返りを残す。
+
+```
+-rgl-range-dropout="Pandar128=30:1.0,50:0.6,80:0.2;QT128=20:1.0,40:0.5"
+```
+
+各項目は `<model の部分文字列>=<距離 m>:<残す確率>,...`。`rgl_lidar_model_name` に部分文字列が含まれる最初の
+項目が効く (`*` はすべての model に一致)。残す確率は、最初の点より手前では 1、点の間は線形、最後の点より先は
+一定。距離は 0 以上で増加、確率は [0, 1] で増加しないこと。書式が誤った項目は、警告を出してそのセンサーでは無効になる。落とす ray はセンサーごとの乱数で決まり、実行ごとに再現はしない。scan ごとに ray の最大距離を引くので、落ちた ray はそれより
+先では何も返さない。曲線は実機に合わせて決める必要があり、既定の曲線は用意していない。
+
 ## World Partition の地図
 
 Town15 などの World Partition の地図では、Unreal Engine は streaming source の周りの cell 単位で地図を読み込み、RGL の scene は読み込まれたものに従う。Static の mesh は従来のセンサーの球による選別を保ち、cell が外されると scene からも外れる。読み込まれていないものは RGL の scene に無い。`ray_cast` の LiDAR が辿る physics の scene に無いのと同じである。ある区域を見るには、そこを読み込ませる (下を見る)。World Partition でない地図 (例: Town10HD_Opt) では、非 Static の部品はこれまでどおり距離に関係なく登録する。下に書く非 Static の部品の距離による選別は、World Partition の地図だけに効く。

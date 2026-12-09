@@ -17,14 +17,72 @@
 #include <util/ue-header-guard-begin.h>
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "Math/UnrealMathUtility.h"
 #include "HAL/FileManager.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include <util/ue-header-guard-end.h>
 
 #include <cmath>
 #include <cstdio>
+
+// ---- Range-dependent return probability ----
+// RGL returns every ray that hits within the sensor's range, so far surfaces give more points than a
+// real lidar, whose returns thin out with range. This optional model thins returns with range only.
+// Spec (CVar rgl.RangeDropout or command line -rgl-range-dropout=...; empty = off, the default):
+//   "<model substring>=<range_m>:<keep>,<range_m>:<keep>,...;<model substring>=..."
+//   e.g. "Pandar128=30:1.0,50:0.6,80:0.2;QT128=20:1.0,40:0.5"
+// The keep probability is 1 below the first breakpoint, linear between breakpoints and constant after
+// the last one. The first entry whose substring occurs in rgl_lidar_model_name applies to a sensor
+// ("*" matches every model).
+static TAutoConsoleVariable<FString> CVarRGLRangeDropout(TEXT("rgl.RangeDropout"), TEXT(""),
+    TEXT("Range-dependent return probability per lidar model: \"Model=r:k,r:k;Model2=...\" (empty = off)."),
+    ECVF_Default);
+
+static void ApplyRangeDropoutCommandLine()
+{
+    static bool bApplied = false;
+    if (bApplied) return;
+    bApplied = true;
+    FString V;
+    if (FParse::Value(FCommandLine::Get(), TEXT("-rgl-range-dropout="), V, false))
+    {
+        CVarRGLRangeDropout->Set(*V, ECVF_SetByCommandline);
+        UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl[range dropout] command line: %s"), *V);
+    }
+}
+
+/// Parse the spec for one model. Returns false (arrays emptied) when no entry matches or the entry is malformed.
+static bool ParseRangeDropout(const FString& Spec, const FString& ModelName, TArray<float>& OutR, TArray<float>& OutK)
+{
+    OutR.Reset(); OutK.Reset();
+    TArray<FString> Entries; Spec.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        FString Key, Curve;
+        if (!Entry.Split(TEXT("="), &Key, &Curve)) continue;
+        Key.TrimStartAndEndInline();
+        if (Key != TEXT("*") && !ModelName.Contains(Key)) continue;
+        TArray<FString> Pts; Curve.ParseIntoArray(Pts, TEXT(","), true);
+        float PrevR = -1.0f, PrevK = 1.0f;
+        for (const FString& Pt : Pts)
+        {
+            FString RS, KS;
+            if (!Pt.Split(TEXT(":"), &RS, &KS)) { OutR.Reset(); OutK.Reset(); return false; }
+            RS.TrimStartAndEndInline(); KS.TrimStartAndEndInline();
+            if (!RS.IsNumeric() || !KS.IsNumeric()) { OutR.Reset(); OutK.Reset(); return false; }
+            const float R = FCString::Atof(*RS), K = FCString::Atof(*KS);
+            // ranges non-negative and strictly increasing, keep in [0,1] and non-increasing
+            if (R < 0.0f || !(R > PrevR) || K < 0.0f || K > 1.0f || K > PrevK) { OutR.Reset(); OutK.Reset(); return false; }
+            OutR.Add(R); OutK.Add(K); PrevR = R; PrevK = K;
+        }
+        return OutR.Num() > 0;
+    }
+    return false;
+}
 
 // ============================================================================
 // Helper macros
@@ -276,6 +334,8 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // 1.5. Set ray range (min/max in meters)
     const float MinRangeM = Desc.MinRange * RGLCoord::UE_TO_RGL;
     const float MaxRangeM = Desc.Range * RGLCoord::UE_TO_RGL;
+    Session->UniformMinRangeM = MinRangeM;
+    Session->UniformMaxRangeM = MaxRangeM;
     rgl_vec2f RayRange = {{ MinRangeM, MaxRangeM }};
     RGL_CHECK_RETURN(rgl_node_rays_set_range(&Session->SetRangeNode, &RayRange, 1), nullptr);
 
@@ -1183,6 +1243,93 @@ FRGLTickResult FRGLBackendImpl::Tick(
     if (Session->CachedTotalRays <= 0)
     {
         return Result;
+    }
+
+    // 2.5. Range-dependent return probability: draw a maximum range per ray for this scan.
+    {
+        ApplyRangeDropoutCommandLine();
+        const FString Spec = CVarRGLRangeDropout.GetValueOnGameThread();
+        if (!Session->bDropoutConfigured || Spec != Session->DropoutSpecApplied)
+        {
+            const bool bWasActive = Session->DropoutRangeM.Num() > 0;
+            const bool bActive = !Spec.IsEmpty() && ParseRangeDropout(
+                Spec, Session->Config.LidarDesc.RglLidarModelName, Session->DropoutRangeM, Session->DropoutKeep);
+            if (!Spec.IsEmpty() && !bActive)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl[range dropout]: no valid entry for model '%s' in \"%s\" (disabled for this sensor)"),
+                    *Session->Config.LidarDesc.RglLidarModelName, *Spec);
+            }
+            if (bActive)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl[range dropout]: model '%s' uses %d breakpoints (%.1f m: %.3f ... %.1f m: %.3f)"),
+                    *Session->Config.LidarDesc.RglLidarModelName, Session->DropoutRangeM.Num(),
+                    Session->DropoutRangeM[0], Session->DropoutKeep[0],
+                    Session->DropoutRangeM.Last(), Session->DropoutKeep.Last());
+                // per-sensor seed so that several lidars do not drop the same ray indices
+                Session->DropoutRngState = 0x9E3779B97F4A7C15ull ^ (static_cast<uint64>(reinterpret_cast<UPTRINT>(Session)) * 0xD1B54A32D192ED03ull);
+            }
+            else if (bWasActive || Session->bDropoutRestorePending)
+            {
+                // switched off at run time: restore the static ranges, and try again next scan if that fails
+                rgl_vec2f Uniform = {{ Session->UniformMinRangeM, Session->UniformMaxRangeM }};
+                const bool bPerRayStatic = Session->RayRanges.Num() == Session->CachedTotalRays;
+                const rgl_status_t Restored = bPerRayStatic
+                    ? rgl_node_rays_set_range(&Session->SetRangeNode, Session->RayRanges.GetData(), Session->CachedTotalRays)
+                    : rgl_node_rays_set_range(&Session->SetRangeNode, &Uniform, 1);
+                Session->bDropoutRestorePending = Restored != RGL_SUCCESS;
+                if (Session->bDropoutRestorePending)
+                {
+                    UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl[range dropout]: could not restore the static ranges; scan skipped"));
+                    return Result;
+                }
+            }
+            Session->DropoutSpecApplied = Spec;
+            Session->bDropoutConfigured = true;
+        }
+        const int32 NumBp = Session->DropoutRangeM.Num();
+        if (NumBp > 0)
+        {
+            const int32 N = Session->CachedTotalRays;
+            Session->ScanRanges.SetNumUninitialized(N);
+            const bool bPerRay = (Session->RayRanges.Num() == N);
+            const float* BpR = Session->DropoutRangeM.GetData();
+            const float* BpK = Session->DropoutKeep.GetData();
+            const float LastKeep = BpK[NumBp - 1];
+            uint64 State = Session->DropoutRngState;
+            for (int32 i = 0; i < N; ++i)
+            {
+                // xorshift64*: uniform u in [0,1)
+                State ^= State >> 12; State ^= State << 25; State ^= State >> 27;
+                const float U = static_cast<float>((State * 0x2545F4914F6CDD1Dull) >> 40) * (1.0f / 16777216.0f);
+                const float MinR = bPerRay ? Session->RayRanges[i].value[0] : Session->UniformMinRangeM;
+                float MaxR = bPerRay ? Session->RayRanges[i].value[1] : Session->UniformMaxRangeM;
+                if (U >= LastKeep)
+                {
+                    // the ray dies at the range where the keep probability falls to U
+                    float Cut = BpR[0];                   // U >= BpK[0]: gone from the first breakpoint on
+                    if (U < BpK[0])
+                    {
+                        for (int32 j = 0; j + 1 < NumBp; ++j)
+                        {
+                            if (U >= BpK[j + 1])
+                            {
+                                const float DK = BpK[j] - BpK[j + 1];
+                                Cut = (DK > 1e-9f) ? BpR[j] + (BpK[j] - U) / DK * (BpR[j + 1] - BpR[j]) : BpR[j + 1];
+                                break;
+                            }
+                        }
+                    }
+                    MaxR = FMath::Min(MaxR, Cut);
+                }
+                Session->ScanRanges[i] = {{ MinR, FMath::Max(MaxR, MinR) }};
+            }
+            Session->DropoutRngState = State;
+            if (rgl_node_rays_set_range(&Session->SetRangeNode, Session->ScanRanges.GetData(), N) != RGL_SUCCESS)
+            {
+                UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl[range dropout]: could not set the per-ray ranges; scan skipped"));
+                return Result;
+            }
+        }
     }
 
     // 3. Update sensor world transform (changes every tick)
