@@ -184,6 +184,7 @@
 * Fixed `sensor.lidar.rgl` hitting **ghosts of instanced meshes whose World Partition cell had streamed out**: an unregistered instanced static mesh component now leaves the RGL scene at the next scene Update instead of staying until the next sync.
 * Fixed `sensor.lidar.rgl` **missing instances of static instanced meshes** once the sensor had moved away from where the component was registered: the instances were chosen once at registration; they are now compared with the sensor spheres again after every sync, capped per Update by `rgl.Scene.MaxIsmInstanceChangesPerUpdate`.
 * Fixed `sensor.lidar.rgl` **not seeing buildings with `sky` in their names**, such as CARLA's skyscraper parts (`SM_Skysc*`): only sky domes and sky spheres are left out by name now, plus any `sky`-named component wider than 2 km.
+* `sensor.lidar.rgl` now **logs an error when `rgl_udp_enabled` is set without a usable destination** (empty `rgl_udp_dest_ip`, or `rgl_udp_dest_port` outside 1-65535), and UDP stays off for that lidar. An empty address used to turn UDP off without a message, and an out-of-range port used to reach the UDP extension.
 * Fixed the RGL scene **giving a new mesh the geometry of a garbage-collected one** that had used the same address: the mesh cache is keyed by the asset's identity.
 * Fixed the RGL scene **waiting for the next periodic sync after World Partition streamed in new cells** near a lidar: a level added with static geometry inside a sensor's registration radius now syncs the scene at once (at most every 0.3 s of simulation time).
 

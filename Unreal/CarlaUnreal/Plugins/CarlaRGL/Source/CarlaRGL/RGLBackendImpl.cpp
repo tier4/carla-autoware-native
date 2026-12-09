@@ -401,14 +401,22 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // ============================================================================
     // (Optional) UDP Raw Packet publishing branch — AWSIM LidarUdpPublisher port
     // ============================================================================
-    const bool bUdpRequested = Desc.UdpEnabled && !Desc.UdpDestIp.IsEmpty();
+    const bool bUdpRequested = Desc.UdpEnabled;
 
     if (bUdpRequested)
     {
         // 1. Extension availability (graceful fallback when missing in .so).
         int32_t UdpAvailable = 0;
         rgl_get_extension_info(RGL_EXTENSION_UDP, &UdpAvailable);
-        if (!UdpAvailable)
+        if (Desc.UdpDestIp.IsEmpty() || Desc.UdpDestPort <= 0 || Desc.UdpDestPort > 65535)
+        {
+            UE_LOG(LogTemp, Error,
+                TEXT("RGLBackendImpl: UDP publishing requested but the destination is not usable "
+                     "(rgl_udp_dest_ip '%s', rgl_udp_dest_port %d; needs an IP and a port in 1-65535). "
+                     "Skipping UDP node."),
+                *Desc.UdpDestIp, Desc.UdpDestPort);
+        }
+        else if (!UdpAvailable)
         {
             UE_LOG(LogTemp, Warning,
                 TEXT("RGLBackendImpl: UDP publishing requested but RGL_EXTENSION_UDP "
