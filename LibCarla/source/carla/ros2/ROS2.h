@@ -169,6 +169,7 @@ public:
       const carla::geom::Transform sensor_transform,
       int W, int H, float Fov,
       const carla::SharedBufferView buffer,
+      double timestamp,
       void *actor = nullptr);
   void ProcessDataFromGNSS(
       uint64_t sensor_type,

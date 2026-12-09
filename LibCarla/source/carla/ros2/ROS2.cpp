@@ -607,8 +607,16 @@ void ROS2::ProcessDataFromCamera(
     const carla::geom::Transform sensor_transform,
     int W, int H, float Fov,
     const carla::SharedBufferView buffer,
+    double timestamp,
     void *actor) {
-  const Stamp stamp = GetStamp();
+  // Stamp the image with its capture time: the read-back can arrive after later
+  // episode ticks. Without a capture time (negative), use the current episode time.
+  Stamp stamp = GetStamp();
+  if (timestamp >= 0.0) {
+    double integral;
+    const double fractional = std::modf(timestamp, &integral);
+    stamp = Stamp{static_cast<int32_t>(integral), static_cast<uint32_t>(fractional * 1000000000.0)};
+  }
   // Image dimensions + FOV are now read straight from ImageSerializer's
   // per-frame header inside the camera publisher's WriteCameraInfo call;
   // the W/H/Fov arguments survive for ABI compatibility with the

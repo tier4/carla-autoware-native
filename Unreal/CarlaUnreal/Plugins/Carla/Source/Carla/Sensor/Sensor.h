@@ -297,6 +297,7 @@ protected:
         W, H,
         Fov,
         BufferView,
+        CaptureContext.Timestamp,
         &Sensor);
     }
 #endif
