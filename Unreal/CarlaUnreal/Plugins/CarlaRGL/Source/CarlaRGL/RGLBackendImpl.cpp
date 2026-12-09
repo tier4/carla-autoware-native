@@ -664,7 +664,15 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // invariant under transforms, so frame choice doesn't matter for payload.
     if (Session->bUdpActive && Session->UdpPublishNode)
     {
-        RGL_CHECK(rgl_graph_node_add_child(PostRaytraceNode, Session->UdpPublishNode));
+        if (rgl_graph_node_add_child(PostRaytraceNode, Session->UdpPublishNode) != RGL_SUCCESS)
+        {
+            // Not in the graph: destroy it here (the graph teardown would not reach it) and stop treating
+            // the session as publishing.
+            UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: Could not attach the UDP publisher to the raytrace graph. UDP disabled."));
+            RGL_CHECK(rgl_graph_destroy(Session->UdpPublishNode));
+            Session->UdpPublishNode = nullptr;
+            Session->bUdpActive = false;
+        }
     }
     RGL_CHECK(rgl_graph_node_add_child(PostRaytraceNode, Session->CompactNode));
 
@@ -706,18 +714,24 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
 
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
 
+    // Destroy the entire connected graph via the root node.
+    // rgl_graph_destroy destroys all connected nodes in the graph. It first waits for the
+    // graph's last asynchronous run; an error pending from that run is returned by this call
+    // and nothing is destroyed, so destroy once more in that case.
+    if (Session->UseRaysNode)
+    {
+        if (rgl_graph_destroy(Session->UseRaysNode) != RGL_SUCCESS)
+        {
+            RGL_CHECK(rgl_graph_destroy(Session->UseRaysNode));
+        }
+    }
+
     // Remove this sensor from distance-culling registration so its surrounding
-    // geometry can be released. World may already be gone (instance auto-cleaned).
+    // geometry can be released, after the graph has stopped using the scene.
+    // World may already be gone (instance auto-cleaned).
     if (UWorld* World = Session->World.Get())
     {
         FRGLSceneManager::GetInstance(World).UnregisterSensor(static_cast<const void*>(Session));
-    }
-
-    // Destroy the entire connected graph via the root node.
-    // rgl_graph_destroy destroys all connected nodes in the graph.
-    if (Session->UseRaysNode)
-    {
-        rgl_graph_destroy(Session->UseRaysNode);
     }
 
     // Clear all handles (they're invalid after graph_destroy)
