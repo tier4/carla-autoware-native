@@ -1212,6 +1212,36 @@ FRGLTickResult FRGLBackendImpl::Tick(
         return Result;
     }
 
+    // 5b. Report once that the first scan of this lidar ran through its UDP publisher node, or the
+    // error that prevents it. Reading the node's result size waits for the asynchronous run, so an
+    // error raised in the run shows here instead of on some later call. It is not a receipt from
+    // the socket.
+    if (Session->bUdpActive && !Session->bUdpReady)
+    {
+        int32 Count = 0;
+        int32 FieldSize = 0;
+        const rgl_status_t UdpStatus = rgl_graph_get_result_size(
+            Session->UdpPublishNode, RGL_FIELD_DISTANCE_F32, &Count, &FieldSize);
+        if (UdpStatus == RGL_SUCCESS)
+        {
+            if (Count > 0)   // 0: nothing went through yet
+            {
+                Session->bUdpReady = true;
+                UE_LOG(LogTemp, Log, TEXT("RGLBackendImpl: First scan ran through the UDP publisher for %s:%d."),
+                    *Session->Config.LidarDesc.UdpDestIp, Session->Config.LidarDesc.UdpDestPort);
+            }
+        }
+        else if (!Session->bUdpFailureReported)
+        {
+            Session->bUdpFailureReported = true;
+            const char* Error = nullptr;
+            rgl_get_last_error_string(&Error);
+            UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: First UDP scan to %s:%d failed (%d): %s"),
+                *Session->Config.LidarDesc.UdpDestIp, Session->Config.LidarDesc.UdpDestPort,
+                static_cast<int32>(UdpStatus), Error ? UTF8_TO_TCHAR(Error) : TEXT("no RGL error detail"));
+        }
+    }
+
     // 6. Collect results only if caller needs them
     double T2 = T1;
     if (bNeedResults)

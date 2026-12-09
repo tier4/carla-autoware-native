@@ -63,6 +63,8 @@ struct FRGLSession
     // ---- ROS2 state ----
     bool bRos2Active = false;
     bool bUdpActive = false;
+    bool bUdpReady = false;            // the first UDP scan went out (logged once)
+    bool bUdpFailureReported = false;  // the first UDP failure was logged
 
     // ---- Self cutout (rgl_self_cutout_radius; see IRGLBackend::SetSelfCutout) ----
     TWeakObjectPtr<AActor> SelfCutoutVehicle;
