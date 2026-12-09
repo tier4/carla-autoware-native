@@ -128,6 +128,23 @@ UDP publishing activates only when `rgl_udp_enabled = true` **and**
 `rgl_udp_dest_ip` is non-empty. With either condition unsatisfied UDP
 stays off regardless of the other attributes.
 
+## Fixed-step sweeps (`-rgl-udp-fixed-step-sweeps`)
+
+In synchronous mode with a fixed step, each lidar follows its own `sensor_tick` cooldown, so
+several lidars on one vehicle can fire on different world ticks and their scans show the scene
+at different times.
+
+The server option `-rgl-udp-fixed-step-sweeps` makes every UDP lidar fire one full revolution
+on the same ticks: every third tick of a 30 Hz fixed step (`fixed_delta_seconds = 1/30`), for a
+10 Hz lidar. Spawn the lidars with `sensor_tick = 0` and `rotation_frequency = 10`. A lidar whose
+tick or rotation does not match logs one warning and does not scan. Lidars without UDP are not
+affected. Other step and rotation rates are not supported yet.
+
+The option paces the whole RGL graph of a UDP lidar, so its RGL ROS 2 point cloud
+(`rgl_lidar_topic_name`) also comes every third tick. It is meant for UDP consumers: a client
+that listens to the lidar's CARLA stream still gets a message on every tick, and on the ticks in
+between it repeats the last scan.
+
 ## Smoke test
 
 ```bash

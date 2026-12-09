@@ -19,7 +19,9 @@
 #include "GameFramework/Actor.h"
 #include "Math/UnrealMathUtility.h"
 #include "HAL/FileManager.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include <util/ue-header-guard-end.h>
 
@@ -1101,6 +1103,41 @@ FRGLTickResult FRGLBackendImpl::Tick(
     if (!Session->AllNodesValid())
     {
         return Result;
+    }
+
+    // -rgl-udp-fixed-step-sweeps: with sensor_tick=0 the actor ticks every physics frame, and every
+    // UDP lidar fires one full revolution on the same episode ticks (every third tick of a 30 Hz
+    // fixed step, for a 10 Hz lidar) instead of each one following its own interval-tick cooldown.
+    static const bool bFixedStepUdp = FParse::Param(FCommandLine::Get(), TEXT("rgl-udp-fixed-step-sweeps"));
+    if (bFixedStepUdp && Session->bUdpActive)
+    {
+        constexpr int32 PhysicsHz = 30;
+        constexpr int32 TicksPerSweep = 3;
+        const FLidarDescription& Desc = Session->Config.LidarDesc;
+        const UWorld* TickWorld = Session->World.Get();
+        if (!TickWorld || !FMath::IsNearlyEqual(TickWorld->GetDeltaSeconds(), 1.0f / PhysicsHz, 1e-5f) ||
+            !FMath::IsNearlyEqual(EffectiveDelta, 1.0f / PhysicsHz, 1e-5f) ||
+            !FMath::IsNearlyEqual(Desc.RotationFrequency, 10.0f) ||
+            !FMath::IsFinite(SimulationTime) || SimulationTime < 0.0)
+        {
+            if (!Session->bReportedFixedStepMismatch)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl: Fixed-step UDP sweeps need a 30 Hz fixed step, "
+                    "sensor_tick=0 and a 10 Hz lidar. Got a tick of %.6f s and a rotation of %.2f Hz; "
+                    "this lidar does not scan until they match."),
+                    EffectiveDelta, Desc.RotationFrequency);
+                Session->bReportedFixedStepMismatch = true;
+            }
+            return Result;
+        }
+        const int64 PhysicsTick = FMath::RoundToInt64(SimulationTime * PhysicsHz);
+        if (PhysicsTick % TicksPerSweep != 0 || PhysicsTick == Session->LastFixedStepUdpTick)
+        {
+            return Result;
+        }
+        Session->LastFixedStepUdpTick = PhysicsTick;
+        Session->bReportedFixedStepMismatch = false;
+        EffectiveDelta = static_cast<float>(TicksPerSweep) / PhysicsHz;
     }
 
     // 1. Update scene geometry (only dynamic entities, frame-cached)

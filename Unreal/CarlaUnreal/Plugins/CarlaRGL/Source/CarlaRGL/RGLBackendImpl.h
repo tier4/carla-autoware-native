@@ -63,6 +63,9 @@ struct FRGLSession
     // ---- ROS2 state ----
     bool bRos2Active = false;
     bool bUdpActive = false;
+    // -rgl-udp-fixed-step-sweeps: the physics tick of the last sweep, and whether the mismatch was logged.
+    int64 LastFixedStepUdpTick = INDEX_NONE;
+    bool bReportedFixedStepMismatch = false;
 
     // ---- Self cutout (rgl_self_cutout_radius; see IRGLBackend::SetSelfCutout) ----
     TWeakObjectPtr<AActor> SelfCutoutVehicle;
