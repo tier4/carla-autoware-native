@@ -17,6 +17,18 @@ tier4/nebula can consume the simulated stream unchanged.
 | `HesaiQT128C2X` | Hesai QT128 (UDP seq) | 2368 |
 | `HesaiPandar128E4X` | Hesai Pandar128 (UDP seq) | 2368 |
 
+### Pandar128E4X high resolution with pairwise firing
+
+`HesaiPandar128E4XHighRes` sends two firing phases per revolution. In the preset, the sparse
+channels alternate between the phases in groups of four. Sensors that fire them in pairs
+(channels 0-1 in the first phase, 2-3 in the second, and so on) need another slot order. When
+the `ring_ids` of the lidar follow that pairwise order, the server asks the UDP extension for the
+pairwise packet layout. This needs a UDP extension that reports the option through
+`rgl_get_lidar_udp_supported_options`; with any other library the server logs an error and UDP
+stays off for that lidar. A pairwise lidar must scan a full revolution per tick
+(`sensor_tick = 0.1`); with another tick it logs one warning and its whole RGL graph does not run. No pairwise preset is shipped: the per-slot calibration comes from the
+real sensor.
+
 ## Prerequisite: build RGL with the UDP extension
 
 The UDP extension lives in the private repository

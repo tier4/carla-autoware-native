@@ -151,6 +151,9 @@ typedef rgl_status_t (*fn_rgl_node_points_udp_publish_t)(
     rgl_node_t*, rgl_lidar_model_t, rgl_udp_options_t,
     const char*, const char*, int32_t);
 static fn_rgl_node_points_udp_publish_t fn_rgl_node_points_udp_publish = nullptr;
+// Optional (UDP extension): not every library has it.
+typedef rgl_status_t (*fn_rgl_get_lidar_udp_supported_options_t)(rgl_lidar_model_t, rgl_udp_options_t*);
+static fn_rgl_get_lidar_udp_supported_options_t fn_rgl_get_lidar_udp_supported_options = nullptr;
 
 // 30. rgl_get_extension_info (always available)
 typedef rgl_status_t (*fn_rgl_get_extension_info_t)(rgl_extension_t, int32_t*);
@@ -403,6 +406,13 @@ rgl_status_t rgl_node_points_udp_publish(
         node, lidar_model, udp_options, device_ip, dest_ip, dest_port);
 }
 
+rgl_status_t rgl_get_lidar_udp_supported_options(
+    rgl_lidar_model_t lidar_model, rgl_udp_options_t* out_options)
+{
+    if (!fn_rgl_get_lidar_udp_supported_options) return RGL_INVALID_STATE;
+    return fn_rgl_get_lidar_udp_supported_options(lidar_model, out_options);
+}
+
 // 30. rgl_get_extension_info
 rgl_status_t rgl_get_extension_info(rgl_extension_t extension, int32_t* out_available)
 {
@@ -487,6 +497,9 @@ bool RGLDynLoader::Load(const char* LibPath)
     LOAD_FN(rgl_node_raytrace_configure_beam_divergence)
     LOAD_FN(rgl_node_raytrace_configure_return_mode)
     LOAD_FN(rgl_node_points_udp_publish)
+    // Optional: resolved without LOAD_FN so that a library without it still loads cleanly.
+    fn_rgl_get_lidar_udp_supported_options =
+        (fn_rgl_get_lidar_udp_supported_options_t)dlsym(Handle, "rgl_get_lidar_udp_supported_options");
     LOAD_FN(rgl_get_extension_info)
     LOAD_FN(rgl_mesh_set_bone_weights)
     LOAD_FN(rgl_mesh_set_restposes)
@@ -541,6 +554,7 @@ void RGLDynLoader::Unload()
     fn_rgl_node_raytrace_configure_beam_divergence = nullptr;
     fn_rgl_node_raytrace_configure_return_mode = nullptr;
     fn_rgl_node_points_udp_publish = nullptr;
+    fn_rgl_get_lidar_udp_supported_options = nullptr;
     fn_rgl_get_extension_info = nullptr;
     fn_rgl_mesh_set_bone_weights = nullptr;
     fn_rgl_mesh_set_restposes = nullptr;

@@ -63,6 +63,8 @@ struct FRGLSession
     // ---- ROS2 state ----
     bool bRos2Active = false;
     bool bUdpActive = false;
+    bool bUdpPairwiseFiring = false;      // Pandar128E4X high resolution with the pairwise layout
+    bool bReportedShortUdpSweep = false;  // the pairwise scan was skipped for a wrong sensor tick (logged once)
 
     // ---- Self cutout (rgl_self_cutout_radius; see IRGLBackend::SetSelfCutout) ----
     TWeakObjectPtr<AActor> SelfCutoutVehicle;

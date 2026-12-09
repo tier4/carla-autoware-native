@@ -53,6 +53,10 @@ typedef enum : uint32_t
     RGL_UDP_HIGH_RESOLUTION_MODE            = 1u << 1,
     RGL_UDP_UP_CLOSE_BLOCKAGE_DETECTION     = 1u << 2,
     RGL_UDP_FIT_QT64_TO_HESAI_PANDAR_DRIVER = 1u << 3,
+    // Pandar128E4X high resolution with the sparse channels fired in pairs (see
+    // IsPandar128E4XPairwiseOrder in RGLBackendImpl.cpp). Only in UDP extensions that report
+    // it through rgl_get_lidar_udp_supported_options. Bit 4 belongs to another option of the extension.
+    RGL_UDP_PANDAR_128E4X_PAIRWISE_FIRING   = 1u << 5,
 } rgl_udp_options_t;
 
 #ifdef __cplusplus
@@ -70,6 +74,12 @@ rgl_status_t rgl_node_points_udp_publish(
     const char* device_ip,
     const char* dest_ip,
     int32_t dest_port);
+
+// Optional: absent in UDP extensions without it; the wrapper then returns RGL_INVALID_STATE.
+// Reports the option bits the extension accepts for a lidar model.
+rgl_status_t rgl_get_lidar_udp_supported_options(
+    rgl_lidar_model_t lidar_model,
+    rgl_udp_options_t* out_options);
 
 #ifdef __cplusplus
 }

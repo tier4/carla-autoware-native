@@ -99,6 +99,96 @@ static const TMap<FString, rgl_lidar_model_t> GLidarModelMap = {
     {TEXT("HesaiPandar128E4XHighRes"), RGL_HESAI_PANDAR_128E4X},
 };
 
+// ---- Pandar128E4X high resolution, pairwise firing ----
+// One revolution has two firing phases of 96 slots. The 64 dense channels (24-87) fire in both
+// phases; the 64 sparse channels fire in one. In the layout of the HesaiPandar128E4XHighRes preset
+// the sparse channels alternate in groups of four (4-7 in the first phase, 0-3 in the second); on
+// sensors that fire them in pairs they alternate in groups of two (0-1 first, 2-3 second). The UDP
+// writer assigns channels by input position, so the pairwise order needs
+// RGL_UDP_PANDAR_128E4X_PAIRWISE_FIRING.
+static constexpr int32 GPandar128E4XPhaseSlots = 96;
+static constexpr int32 GPandar128E4XHighResSlots = 2 * GPandar128E4XPhaseSlots;
+static constexpr float GPandar128E4XScanPeriod = 0.1f;   // 10 Hz
+static constexpr uint32 GPandar128E4XHighResPointsPerSecond = 3456000;
+
+static bool IsPandar128E4XDenseChannel(int32 Channel)
+{
+    return Channel >= 24 && Channel < 88;
+}
+
+/// RingIds (192 entries) are in the pairwise firing order.
+static bool IsPandar128E4XPairwiseOrder(const TArray<int32>& RingIds)
+{
+    if (RingIds.Num() != GPandar128E4XHighResSlots)
+    {
+        return false;
+    }
+    int32 Slot = 0;
+    for (int32 Phase = 0; Phase < 2; ++Phase)
+    {
+        for (int32 Channel = 0; Channel < 128; ++Channel)
+        {
+            if ((IsPandar128E4XDenseChannel(Channel) || (Channel % 4) / 2 == Phase) &&
+                RingIds[Slot++] != Channel)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// The rest of what the pairwise packet layout relies on: full 192-slot arrays, a 0 / 0.1 degree
+/// step offset per phase, the Hesai azimuth origin, 10 Hz, and one calibration per dense channel.
+static bool IsValidPandar128E4XPairwiseDescription(const FLidarDescription& Desc)
+{
+    if (Desc.Channels != GPandar128E4XHighResSlots ||
+        Desc.VerticalAngles.Num() != GPandar128E4XHighResSlots ||
+        Desc.HorizontalAngleOffsets.Num() != GPandar128E4XHighResSlots ||
+        Desc.HorizontalStepOffsets.Num() != GPandar128E4XHighResSlots ||
+        Desc.PointsPerSecond != GPandar128E4XHighResPointsPerSecond ||
+        !FMath::IsNearlyEqual(Desc.HorizontalStartAngle, -90.0f, 1e-4f) ||
+        !FMath::IsNearlyEqual(Desc.RotationFrequency, 1.0f / GPandar128E4XScanPeriod))
+    {
+        return false;
+    }
+    int32 FirstSlot[128]{};
+    for (int32 Slot = 0; Slot < GPandar128E4XHighResSlots; ++Slot)
+    {
+        const float Elevation = Desc.VerticalAngles[Slot];
+        const float AzimuthOffset = Desc.HorizontalAngleOffsets[Slot];
+        const bool bFirstPhase = Slot < GPandar128E4XPhaseSlots;
+        if (!FMath::IsFinite(Elevation) || !FMath::IsFinite(AzimuthOffset) ||
+            !FMath::IsNearlyEqual(Desc.HorizontalStepOffsets[Slot], bFirstPhase ? 0.0f : 0.1f, 1e-5f))
+        {
+            return false;
+        }
+        const int32 Channel = Desc.RingIds[Slot];
+        if (bFirstPhase)
+        {
+            FirstSlot[Channel] = Slot;
+        }
+        else if (IsPandar128E4XDenseChannel(Channel))
+        {
+            // The decoder has one calibration per physical channel.
+            const int32 Other = FirstSlot[Channel];
+            if (!FMath::IsNearlyEqual(Elevation, Desc.VerticalAngles[Other], 1e-4f) ||
+                !FMath::IsNearlyEqual(AzimuthOffset, Desc.HorizontalAngleOffsets[Other], 1e-4f))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool SupportsPandar128E4XPairwiseUdp(rgl_lidar_model_t Model)
+{
+    rgl_udp_options_t Options = RGL_UDP_NO_ADDITIONAL_OPTIONS;
+    return rgl_get_lidar_udp_supported_options(Model, &Options) == RGL_SUCCESS &&
+           (Options & RGL_UDP_PANDAR_128E4X_PAIRWISE_FIRING) != 0;
+}
+
 // Return mode whitelist per LiDAR model. Names match the strings accepted
 // by FLidarDescription::ReturnMode (lower-case).
 static bool IsReturnModeSupportedForModel(const FString& Model, const FString& Mode)
@@ -424,6 +514,10 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
         else
         {
             const rgl_lidar_model_t* FoundModel = GLidarModelMap.Find(Desc.RglLidarModelName);
+            // Ring ids in the pairwise order ask for the pairwise packet layout; any other order
+            // keeps the layout of the HesaiPandar128E4XHighRes preset.
+            const bool bPairwiseFiring = Desc.RglLidarModelName == TEXT("HesaiPandar128E4XHighRes") &&
+                IsPandar128E4XPairwiseOrder(Desc.RingIds);
             if (!FoundModel)
             {
                 UE_LOG(LogTemp, Warning,
@@ -442,6 +536,20 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                     TEXT("RGLBackendImpl: Return mode '%s' not supported by "
                          "model '%s' for UDP. UDP disabled."),
                     *Desc.ReturnMode, *Desc.RglLidarModelName);
+            }
+            else if (bPairwiseFiring && !IsValidPandar128E4XPairwiseDescription(Desc))
+            {
+                UE_LOG(LogTemp, Warning,
+                    TEXT("RGLBackendImpl: Pandar128E4X pairwise firing needs 192 calibrated slots, "
+                         "0 / 0.1 degree step offsets, horizontal_start_angle=-90, 10 Hz and "
+                         "3456000 points per second. UDP disabled."));
+            }
+            else if (bPairwiseFiring && !SupportsPandar128E4XPairwiseUdp(*FoundModel))
+            {
+                UE_LOG(LogTemp, Error,
+                    TEXT("RGLBackendImpl: The loaded libRobotecGPULidar.so does not support Pandar128E4X "
+                         "pairwise firing over UDP. UDP disabled for '%s':%d."),
+                    *Desc.UdpDestIp, Desc.UdpDestPort);
             }
             else
             {
@@ -496,6 +604,11 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                 if (M == TEXT("HesaiPandar128E4XHighRes"))
                 {
                     UdpOptions |= RGL_UDP_HIGH_RESOLUTION_MODE;
+                    if (bPairwiseFiring)
+                    {
+                        UdpOptions |= RGL_UDP_PANDAR_128E4X_PAIRWISE_FIRING;
+                        Session->bUdpPairwiseFiring = true;
+                    }
                     UE_LOG(LogTemp, Log,
                         TEXT("RGLBackendImpl: high-resolution mode enabled for '%s'"),
                         *M);
@@ -1101,6 +1214,25 @@ FRGLTickResult FRGLBackendImpl::Tick(
     if (!Session->AllNodesValid())
     {
         return Result;
+    }
+
+    if (Session->bUdpActive && Session->bUdpPairwiseFiring)
+    {
+        // The pairwise packetizer takes each input as one complete revolution starting at the origin.
+        if (!FMath::IsNearlyEqual(EffectiveDelta, GPandar128E4XScanPeriod, 1e-6f))
+        {
+            if (!Session->bReportedShortUdpSweep)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("RGLBackendImpl: Pandar128E4X pairwise scan skipped because the "
+                    "sensor tick is %.6f s. Set the sensor tick to %.3f s."),
+                    EffectiveDelta, GPandar128E4XScanPeriod);
+                Session->bReportedShortUdpSweep = true;
+            }
+            return Result;
+        }
+        EffectiveDelta = GPandar128E4XScanPeriod;
+        InOutHorizontalAngle = 0.0f;
+        Session->bReportedShortUdpSweep = false;
     }
 
     // 1. Update scene geometry (only dynamic entities, frame-cached)
