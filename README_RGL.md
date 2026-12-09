@@ -374,6 +374,7 @@ sent (`rgl_entity_set_pose_world`) and RGL skins on the GPU.
 | `rgl.SkeletalMesh.Scope` | 0 | 0 = pawn-owned only; 1 = all skeletal components. |
 | `rgl.SkeletalMesh.MaxEntities` | 64 | Budget; nearest-to-sensor wins (counts entities kept by unregistration hysteresis too). |
 | `rgl.SkeletalMesh.MinLOD` | 0 | Lowest LOD index the extractor may use; raise to trade fidelity for VRAM/skinning cost. |
+| `rgl.SkeletalMesh.Proxy` | 1 | Trace the static mesh `<SkeletalMesh>_RGLProxy` (same folder, authored in the skeletal component's space) instead of the skinned mesh when one exists. It follows the component transform rigidly. Applies at registration. A vehicle with `rgl_self_cutout_radius` lidars keeps its cut skeletal mesh instead. If the proxy cannot be uploaded, the skeletal mesh is traced. In a package the proxy must be cooked: nothing references it, so put it in an always-cook directory or list it explicitly. |
 
 Device memory is roughly **24 B x vertices per registered skeletal entity** (RGL's
 SkeletonAnimator + GAS), e.g. ~8 MB for a 347k-vertex LOD0 vehicle; use `MaxEntities` and
@@ -389,7 +390,7 @@ every build configuration, including Shipping), or, in Development/editor builds
 > `Config/DefaultEngine.ini`, or the dedicated Shipping-safe switches added on this
 > branch: `-rgl-skeletal-mesh-enable=<0|1>`, `-rgl-skeletal-mesh-always-tick-pose=<0|1>`,
 > `-rgl-skeletal-mesh-scope=<0|1>`, `-rgl-skeletal-mesh-max-entities=<n>`,
-> `-rgl-skeletal-mesh-min-lod=<n>`.
+> `-rgl-skeletal-mesh-min-lod=<n>`, `-rgl-skeletal-mesh-proxy=<0|1>`.
 
 Known limits:
 

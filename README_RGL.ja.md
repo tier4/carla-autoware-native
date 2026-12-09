@@ -357,6 +357,7 @@ model ごとに Nebula の process を 1 つずつ順に動かして、最後に
 | `rgl.SkeletalMesh.Scope` | 0 | 0 = pawn が持つものだけ、1 = 全部の skeletal の component。 |
 | `rgl.SkeletalMesh.MaxEntities` | 64 | 予算。センサーに近いものが勝つ (登録解除の hysteresis で残っている entity も数える)。 |
 | `rgl.SkeletalMesh.MinLOD` | 0 | extractor が使ってよい最も低い LOD の番号。上げると、精細さと引き換えに VRAM と skinning の費用が減る。 |
+| `rgl.SkeletalMesh.Proxy` | 1 | static mesh `<SkeletalMesh>_RGLProxy`（同じフォルダ、skeletal component の座標系で作る）があれば、skinning した mesh の代わりにそれを trace する。component の transform に剛体として追従する。登録時に効く。`rgl_self_cutout_radius` の LiDAR が付いた車両では、面を抜いた skeletal mesh が優先される。proxy を upload できない場合は skeletal mesh を trace する。package では proxy を cook する必要がある (どこからも参照されないので、always-cook の directory に置くか、明示的に指定する)。 |
 
 device の memory は、登録した skeletal の entity 1 つあたり、おおよそ **24 B x 頂点の数**
 (RGL の SkeletonAnimator + GAS) である。例: 347k 頂点の LOD0 の車両で約 8 MB。
@@ -372,7 +373,7 @@ package の `Config/DefaultEngine.ini` の `[ConsoleVariables]` の節で設定�
 > `Config/DefaultEngine.ini` の CVar か、この branch で足した、Shipping でも効く専用の
 > switch を使う: `-rgl-skeletal-mesh-enable=<0|1>`、`-rgl-skeletal-mesh-always-tick-pose=<0|1>`、
 > `-rgl-skeletal-mesh-scope=<0|1>`、`-rgl-skeletal-mesh-max-entities=<n>`、
-> `-rgl-skeletal-mesh-min-lod=<n>`。
+> `-rgl-skeletal-mesh-min-lod=<n>`、`-rgl-skeletal-mesh-proxy=<0|1>`。
 
 既知の限界:
 
