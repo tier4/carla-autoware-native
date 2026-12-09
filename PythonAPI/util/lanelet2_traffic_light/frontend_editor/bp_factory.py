@@ -37,7 +37,13 @@ def _load_parent_class(parent_bp_path: Optional[str]):
     if parent_bp_path is None:
         return unreal.TrafficLightBase
     asset_path = _asset_path_only(parent_bp_path)
-    cls = unreal.EditorAssetLibrary.load_blueprint_class(asset_path)
+    # In a commandlet, plugin content can be mounted before its assets are in
+    # the asset registry, and load_blueprint_class() then finds nothing. Load
+    # the generated class by its object path first.
+    name = asset_path.rsplit("/", 1)[-1]
+    cls = unreal.load_class(None, f"{asset_path}.{name}_C")
+    if cls is None:
+        cls = unreal.EditorAssetLibrary.load_blueprint_class(asset_path)
     if cls is None:
         # T4 sample BP not found. Emit warning and fall back.
         unreal.log_warning(
