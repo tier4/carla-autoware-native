@@ -620,7 +620,9 @@ void FFrameData::PlayWorldState(FMirrorState &MirrorState)
     }
 #if defined(WITH_ROS2)
     auto ROS2 = carla::ros2::ROS2::GetInstance();
-    if (ROS2 && ROS2->IsEnabled() && (ROS2->GetPublishTF() != Globals.publish_tf))
+    // A render worker never publishes TF, whatever the primary does.
+    if (ROS2 && ROS2->IsEnabled() && !Episode->IsRenderWorker() &&
+        (ROS2->GetPublishTF() != Globals.publish_tf))
     {
       ROS2->SetPublishTF(Globals.publish_tf);
     }
@@ -1733,6 +1735,16 @@ std::pair<int, uint32_t> FFrameData::ProcessReplayerEventAdd(
 
   if (result.first != 0)
   {
+    // A render worker mirrors the other sensors without running them.
+    if (Episode->IsRenderWorker() && result.second->GetActorType() == FCarlaActor::ActorType::Sensor &&
+        !ActorDesc.Id.StartsWith(TEXT("sensor.camera.")))
+    {
+      if (AActor *Actor = result.second->GetActor())
+      {
+        Actor->SetActorTickEnabled(false);
+      }
+    }
+
     // disable physics and autopilot on vehicles
     if (result.second->GetActorType() == FCarlaActor::ActorType::Vehicle)
     {

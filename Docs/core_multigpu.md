@@ -170,6 +170,7 @@ Every frame the primary sends what changed in its world, and on a full resynchro
 - `--ros2` on the primary publishes what the primary produces: clock, TF and the data of sensors that run on the primary.
 - A `-nullrhi` primary with `--ros2` never renders or publishes camera images.
 - Camera images can only be published by a rendering secondary started with `--ros2`. The secondary publishes the cameras it owns.
+- `-carla-render-workers`, given to the primary and to every secondary, makes the secondaries render cameras only. The primary keeps every other sensor (LiDAR, radar, GNSS, IMU and the rest), and a secondary started with `--ros2` publishes its cameras but writes neither `/clock` nor TF; only the primary does. The secondary still registers its `/clock` writer, which also brings its middleware up, so discovery lists it.
 - Ownership of ROS 2 publication across several ROS-enabled secondaries is not solved yet. A ROS-enabled secondary can publish topics for sensors it only mirrors, and a topic can have more than one publisher. Check the publishers of each topic (`ros2 topic info -v`) before relying on a multi-secondary ROS 2 setup.
 
 ---

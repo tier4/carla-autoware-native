@@ -395,7 +395,16 @@ public:
 
   bool bIsPrimaryServer = true;
 
+  /// A secondary started with -carla-render-workers: it renders and publishes
+  /// cameras only, every other sensor runs on the primary.
+  bool IsRenderWorker() const
+  {
+    return bIsRenderWorker;
+  }
+
 private:
+
+  bool bIsRenderWorker = false;
 
   friend class ACarlaGameModeBase;
   friend class AAutowareGameModeBase;

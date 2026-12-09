@@ -76,8 +76,10 @@ public:
   /// kUnsetDomainId (the default) keeps each middleware's native default.
   /// @return true on success, false if the requested middleware is unavailable
   /// (ROS 2 is then left disabled).
+  /// @a publish_clock false keeps /clock silent, for a render worker
+  /// (-carla-render-workers) that leaves it to the primary server.
   bool Enable(bool enable, Middleware middleware = Middleware::FastDDS,
-      int domain_id = kUnsetDomainId);
+      int domain_id = kUnsetDomainId, bool publish_clock = true);
   void Shutdown();
   bool IsEnabled() { return _enabled; }
   void SetFrame(uint64_t frame);
@@ -374,6 +376,7 @@ private:
 
   std::atomic<bool> _enabled{false};
   std::atomic<bool> _publish_tf{true};
+  std::atomic<bool> _publish_clock{true};
   std::atomic<uint64_t> _frame{0};
   Stamp _stamp;
 

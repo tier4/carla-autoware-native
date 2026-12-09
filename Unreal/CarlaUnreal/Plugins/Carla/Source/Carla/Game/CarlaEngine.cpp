@@ -550,7 +550,15 @@ void FCarlaEngine::NotifyInitGame(const UCarlaSettings &Settings)
       ApplySensorQos(carla::ros2::ROS2::SensorQosClass::Camera, Settings.ROS2CameraQos, TEXT("camera"));
       ApplySensorQos(carla::ros2::ROS2::SensorQosClass::Lidar, Settings.ROS2LidarQos, TEXT("lidar"));
       ApplySensorQos(carla::ros2::ROS2::SensorQosClass::Imu, Settings.ROS2ImuQos, TEXT("IMU"));
-      if (!ROS2->Enable(true, Parsed.middleware, DomainId))
+      // -carla-render-workers: this secondary renders and publishes cameras only; /clock and
+      // TF stay with the primary server.
+      const bool bRenderWorker = !bIsPrimaryServer &&
+          FParse::Param(FCommandLine::Get(), TEXT("carla-render-workers"));
+      if (bRenderWorker)
+      {
+        ROS2->SetPublishTF(false);
+      }
+      if (!ROS2->Enable(true, Parsed.middleware, DomainId, !bRenderWorker))
       {
         // Either the middleware is not compiled in, or it failed to start
         // (e.g. an invalid DDS profile); ROS2::Enable logged which one.
@@ -662,6 +670,8 @@ void FCarlaEngine::NotifyBeginEpisode(UCarlaEpisode &Episode)
   Server.NotifyBeginEpisode(Episode);
 
   Episode.bIsPrimaryServer = bIsPrimaryServer;
+  Episode.bIsRenderWorker = !bIsPrimaryServer &&
+      FParse::Param(FCommandLine::Get(), TEXT("carla-render-workers"));
 
   if (!bIsPrimaryServer && Secondary)
   {

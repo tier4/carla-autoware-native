@@ -121,6 +121,12 @@ void ARGLLidar::BeginPlay()
 {
     Super::BeginPlay();
 
+    // A render worker (-carla-render-workers) only mirrors this lidar; the primary traces it.
+    if (GetEpisode().IsRenderWorker())
+    {
+        return;
+    }
+
     LidarMeasurement = carla::sensor::data::LidarData(Description.Channels);
 
     CreateRGLGraph();

@@ -64,7 +64,8 @@ namespace ros2 {
 // static fields
 std::shared_ptr<ROS2> ROS2::_instance;
 
-bool ROS2::Enable(bool enable, Middleware middleware, int domain_id) {
+bool ROS2::Enable(bool enable, Middleware middleware, int domain_id, bool publish_clock) {
+  _publish_clock = publish_clock;
   // Select the ROS 2 middleware before any publisher or subscriber is created.
   // SetActiveMiddleware is the DDS-free bridge that resolves availability inside
   // the shared library (the CARLA_ROS2_MIDDLEWARE_* macros are not visible here
@@ -168,7 +169,7 @@ void ROS2::SetTimestamp(double timestamp) {
     _stamp = stamp;
     clock_publisher = _clock_publisher;
   }
-  if (clock_publisher) {
+  if (clock_publisher && _publish_clock) {
     clock_publisher->Write(stamp.seconds, stamp.nanoseconds);
     clock_publisher->Publish();
   }

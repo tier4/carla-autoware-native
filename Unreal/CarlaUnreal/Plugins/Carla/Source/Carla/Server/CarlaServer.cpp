@@ -266,6 +266,15 @@ private:
       RESPOND_ERROR("this is a Multi-GPU secondary server: it mirrors the primary and answers read-only calls only; send this call to the primary server"); \
     }
 
+// -carla-render-workers: the secondaries render cameras only, so every other
+// sensor stays on the primary.
+static bool StaysOnPrimaryWithRenderWorkers(const FString &Desc)
+{
+  static const bool bRenderWorkers =
+      FParse::Param(FCommandLine::Get(), TEXT("carla-render-workers"));
+  return bRenderWorkers && !Desc.StartsWith(TEXT("sensor.camera."));
+}
+
 static std::vector<std::string> MakeStringVector(const TArray<FString> &Names)
 {
   std::vector<std::string> Result;
@@ -1373,7 +1382,7 @@ void FCarlaServer::FPimpl::BindActions()
 
     // collision sensor always in primary server in multi-gpu
     FString Desc = Episode->GetActorDescriptionFromStream(sensor_id);
-    if (Desc == "" || Desc == "sensor.other.collision")
+    if (Desc == "" || Desc == "sensor.other.collision" || StaysOnPrimaryWithRenderWorkers(Desc))
     {
       ForceInPrimary = true;
     }
@@ -1431,7 +1440,7 @@ void FCarlaServer::FPimpl::BindActions()
 
     // collision sensor always in primary server in multi-gpu
     FString Desc = Episode->GetActorDescriptionFromStream(sensor_id);
-    if (Desc == "" || Desc == "sensor.other.collision")
+    if (Desc == "" || Desc == "sensor.other.collision" || StaysOnPrimaryWithRenderWorkers(Desc))
     {
       ForceInPrimary = true;
     }
@@ -1490,7 +1499,7 @@ void FCarlaServer::FPimpl::BindActions()
 
     // collision sensor always in primary server in multi-gpu
     FString Desc = Episode->GetActorDescriptionFromStream(sensor_id);
-    if (Desc == "" || Desc == "sensor.other.collision")
+    if (Desc == "" || Desc == "sensor.other.collision" || StaysOnPrimaryWithRenderWorkers(Desc))
     {
       ForceInPrimary = true;
     }
@@ -1522,7 +1531,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
 
     // collision sensor always in primary server in multi-gpu
     FString Desc = Episode->GetActorDescriptionFromStream(sensor_id);
-    if (Desc == "" || Desc == "sensor.other.collision")
+    if (Desc == "" || Desc == "sensor.other.collision" || StaysOnPrimaryWithRenderWorkers(Desc))
     {
       ForceInPrimary = true;
     }
