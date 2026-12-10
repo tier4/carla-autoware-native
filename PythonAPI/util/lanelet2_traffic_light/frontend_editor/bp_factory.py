@@ -37,7 +37,15 @@ def _load_parent_class(parent_bp_path: Optional[str]):
     if parent_bp_path is None:
         return unreal.TrafficLightBase
     asset_path = _asset_path_only(parent_bp_path)
-    cls = unreal.EditorAssetLibrary.load_blueprint_class(asset_path)
+    # load_blueprint_class() looks the asset up in the asset registry. In a
+    # commandlet the registry lists the project's content but no plugin content
+    # (until AssetRegistry.search_all_assets(True) is called), so the lookup of
+    # a parent in a plugin finds nothing. Load the generated class by its
+    # object path first; that does not depend on the registry.
+    name = asset_path.rsplit("/", 1)[-1]
+    cls = unreal.load_class(None, f"{asset_path}.{name}_C")
+    if cls is None:
+        cls = unreal.EditorAssetLibrary.load_blueprint_class(asset_path)
     if cls is None:
         # T4 sample BP not found. Emit warning and fall back.
         unreal.log_warning(
