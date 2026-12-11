@@ -15,7 +15,11 @@
 //   - the native ROS 2 outputs (IMU samples: ImuStampNs, then NotePublished
 //     once a sample was actually sent);
 //   - other output paths (e.g. the LiDAR UDP packets) through WithClock and
-//     WriteCapture.
+//     WriteCapture;
+//   - consumers of the stamp map itself (e.g. raw sink libraries): each one
+//     registered with AddMapConsumer is handed the new intervals on every
+//     tick, from OnTick, whatever its own output rate (TakeMapIntervals is
+//     the same with a cursor the caller keeps and polls).
 // All calls are serialized by one mutex. Events raised by the clock are
 // written to events.log right after the call that raised them.
 //
@@ -32,6 +36,7 @@
 #include "carla/ros2/StampClock.h"
 #include "carla/ros2/StampClockLog.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -42,6 +47,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace carla {
 namespace ros2 {
@@ -197,7 +203,9 @@ public:
     const int64_t prev_s_ns = same_episode ? _frame_s_ns : 0;
     const bool too_long = static_cast<__int128>(s_ns) - prev_s_ns > kStampMaxTickNs;
     const StampInterval iv = _clock.OnTick(episode, frame, s_ns, real_ns, mono_ns);
-    _clock.DrainNewIntervals();  // the interval of this tick is written below
+    // The interval of this tick is written below. The consumers of the map
+    // read it from the StampClock's kept intervals (KeptIntervalsAfter).
+    _clock.DrainNewIntervals();
     ++_ticks;
     _log.WriteTick(_ticks, episode, mono_ns, real_ns, s_ns, frame, iv);
     _last_frame = frame;
@@ -234,6 +242,11 @@ public:
     _frame_stamp = stamp;
     _frame_stamp_valid = true;
     _frame_stamp_noted = false;
+    lock.unlock();
+    // Every registered consumer gets this tick's interval now, before any
+    // output of the frame (see AddMapConsumer).
+    DeliverMap();
+    if (HasFatal()) return std::nullopt;
     return stamp;
   }
 
@@ -308,6 +321,77 @@ public:
       ~DrainOnExit() { self->DrainLocked(); }
     } drain{this};
     return f(_clock);
+  }
+
+  /// Where one consumer of the stamp map stands: the last interval it was
+  /// given. A new cursor has been given nothing.
+  struct MapCursor {
+    bool started = false;
+    uint32_t episode = 0;
+    uint64_t k = 0;
+  };
+
+  /// The intervals `cursor` was not given yet, oldest first, read from the
+  /// StampClock's kept intervals (the current episode, the last history_ns
+  /// of simulation time); the cursor moves past them. A cursor that was
+  /// given nothing gets every kept interval. A cursor whose next interval is
+  /// no longer kept (it was not polled for longer than the history, or not
+  /// across the start of a new episode) is a fatal error: false, nothing is
+  /// handed out and the cursor stays.
+  bool TakeMapIntervals(MapCursor *cursor, std::vector<StampInterval> *out) {
+    if (out != nullptr) out->clear();
+    if (cursor == nullptr || out == nullptr) return false;
+    std::unique_lock<std::mutex> lock(_mutex);
+    std::string reason;
+    if (!CollectMapLocked(*cursor, out, &reason)) {
+      out->clear();
+      FailLocked(lock, reason);
+      return false;
+    }
+    AdvanceCursor(cursor, *out);
+    return true;
+  }
+
+  /// What a map consumer did with the intervals it was handed.
+  enum class MapDelivery {
+    Taken,     ///< it holds them now
+    Rejected,  ///< a fatal error (the reason is set)
+    Gone       ///< the consumer stopped: it is removed and not called again
+  };
+
+  /// Called with the intervals a consumer has not had yet (never empty),
+  /// oldest first. It must not call back into this object.
+  using MapConsumer =
+      std::function<MapDelivery(const std::vector<StampInterval> &, std::string *reason)>;
+
+  /// Registers a consumer of the map (e.g. the hand-over to a raw sink) and
+  /// hands it the kept intervals at once. From then on OnTick hands it each
+  /// new interval right after the tick, so its intervals never depend on
+  /// how often its owner runs. False (with the reason; the consumer is not
+  /// kept) if it rejected them (a fatal error) or the run failed already.
+  /// Use from the thread that calls OnTick; a consumer that stops returns
+  /// Gone on its next call.
+  bool AddMapConsumer(MapConsumer consumer, std::string *error) {
+    std::lock_guard<std::mutex> delivery(_delivery_mutex);
+    if (HasFatal()) {
+      if (error) *error = "the run failed already";
+      return false;
+    }
+    _consumers.push_back({std::move(consumer), MapCursor{}});
+    std::string reason;
+    if (DeliverToLocked(_consumers.back(), &reason) == MapDelivery::Rejected) {
+      _consumers.pop_back();
+      if (error) *error = reason;
+      return false;
+    }
+    if (_consumers.back().gone) _consumers.pop_back();
+    return true;
+  }
+
+  /// Number of registered map consumers (tests).
+  size_t MapConsumerCount() const {
+    std::lock_guard<std::mutex> delivery(_delivery_mutex);
+    return _consumers.size();
   }
 
   /// Writes one captures.log line and counts it for its LiDAR in final.
@@ -414,6 +498,78 @@ private:
     NoteLogLocked();
   }
 
+  // The kept intervals after `cursor`; false (with the reason) when the
+  // next interval the cursor needs is no longer kept.
+  bool CollectMapLocked(const MapCursor &cursor, std::vector<StampInterval> *out,
+                        std::string *reason) const {
+    *out = _clock.KeptIntervalsAfter(cursor.started, cursor.episode, cursor.k);
+    if (!cursor.started || out->empty()) return true;
+    const StampInterval &first = out->front();
+    const bool same_episode = first.episode == cursor.episode;
+    const uint64_t want = same_episode ? cursor.k + 1 : 0;
+    if (first.k == want) return true;
+    if (reason) {
+      *reason = "a stamp map consumer missed intervals: it needs episode " +
+                std::to_string(same_episode ? cursor.episode : first.episode) + " k " +
+                std::to_string(want) + ", the oldest kept is k " + std::to_string(first.k);
+    }
+    return false;
+  }
+
+  static void AdvanceCursor(MapCursor *cursor, const std::vector<StampInterval> &given) {
+    if (given.empty()) return;
+    cursor->started = true;
+    cursor->episode = given.back().episode;
+    cursor->k = given.back().k;
+  }
+
+  struct MapConsumerEntry {
+    MapConsumer consumer;
+    MapCursor cursor;
+    bool gone = false;
+  };
+
+  // Hands one consumer its new intervals (outside _mutex). Caller holds
+  // _delivery_mutex. A rejection or a missed interval raises the fatal error.
+  MapDelivery DeliverToLocked(MapConsumerEntry &entry, std::string *reason) {
+    std::vector<StampInterval> intervals;
+    {
+      std::unique_lock<std::mutex> lock(_mutex);
+      if (!_fatal.empty()) return MapDelivery::Gone;
+      if (!CollectMapLocked(entry.cursor, &intervals, reason)) {
+        FailLocked(lock, *reason);
+        return MapDelivery::Rejected;
+      }
+    }
+    if (intervals.empty()) return MapDelivery::Taken;
+    std::string why;
+    const MapDelivery result = entry.consumer(intervals, &why);
+    if (result == MapDelivery::Taken) {
+      AdvanceCursor(&entry.cursor, intervals);
+    } else if (result == MapDelivery::Gone) {
+      entry.gone = true;
+    } else {
+      *reason = why.empty() ? std::string("a stamp map consumer rejected the intervals") : why;
+      RaiseFatal(*reason);
+    }
+    return result;
+  }
+
+  // Hands every registered consumer its new intervals; drops the consumers
+  // that are gone or failed.
+  void DeliverMap() {
+    std::lock_guard<std::mutex> delivery(_delivery_mutex);
+    for (MapConsumerEntry &entry : _consumers) {
+      if (entry.gone) continue;
+      std::string reason;
+      if (DeliverToLocked(entry, &reason) == MapDelivery::Rejected) entry.gone = true;
+      if (HasFatal()) break;
+    }
+    _consumers.erase(std::remove_if(_consumers.begin(), _consumers.end(),
+                                    [](const MapConsumerEntry &e) { return e.gone; }),
+                     _consumers.end());
+  }
+
   void NoteLogLocked() {
     if (!_log.ok() && _log_error.empty()) {
       _log_error = _log.error().empty() ? std::string("log write failed") : _log.error();
@@ -428,6 +584,10 @@ private:
   FatalHandler _fatal_handler;
   FinishHook _finish_hook;
   std::map<std::string, uint64_t> _capture_ids;
+  // Lock order: _delivery_mutex, then _mutex. The consumers are called
+  // with _delivery_mutex held and _mutex free.
+  mutable std::mutex _delivery_mutex;
+  std::vector<MapConsumerEntry> _consumers;
   bool _started = false;
   bool _finished = false;
   bool _have_tick = false;

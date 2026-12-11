@@ -22,6 +22,17 @@
 
 #include "Carla/Sensor/carla_imu_raw_sink.h"
 
+// Forward declaration only (Sensor/RawSinkTimeMap.h needs ROS 2): the members
+// keep the same layout in every build.
+namespace RawSinkTimeMap
+{
+  class FFeed;
+}
+namespace RawSinkExit
+{
+  class FSink;
+}
+
 #include "InertialMeasurementUnitHighPrecision.generated.h"
 
 /// Output mode for the high-precision IMU.
@@ -158,6 +169,16 @@ private:
   /// User data of the sink's log callback (the sensor name); freed after the
   /// sink is destroyed, since the callback may run on a sink thread until then.
   FString *RawSinkLogName = nullptr;
+
+  /// Wall stamp mode only: hands the sink the run's stamp map on every
+  /// world tick (Sensor/RawSinkTimeMap.h). nullptr in sim mode and without
+  /// ROS 2.
+  RawSinkTimeMap::FFeed *RawSinkTimeMapFeed = nullptr;
+
+  /// The sink's entry in RawSinkExit::Registry() (empty = no sink): every
+  /// output to the sink goes through it (Use), and it alone destroys the
+  /// sink, so that a fatal error still finishes the sink's record.
+  std::shared_ptr<RawSinkExit::FSink> RawSinkEntry;
 
   void StartRawSinkOnce();
   void StopRawSink();

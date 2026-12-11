@@ -21,6 +21,9 @@
 #include "Carla/Traffic/TrafficLightManager.h"
 #include "Carla/Actor/ActorData.h"
 #include "Carla/Sensor/Sensor.h"
+#if PLATFORM_LINUX
+#include "Carla/Sensor/RawSinkExit.h"
+#endif
 
 #include <util/disable-ue4-macros.h>
 #include <carla/Logging.h>
@@ -169,15 +172,46 @@ static void FCarlaEngine_PrepareGeneratedWorld(UWorld *World, const carla::multi
   }
 }
 
-// A -ros2-stamp-* error the server must not run with. One grep-able line on
-// stderr and in the log, then an immediate exit (no final record is written,
-// so the run cannot pass as complete). Callable from any thread.
+// A -ros2-stamp-* error the server must not run with: (a) every output stops
+// at once, before anything else (the raw sinks get nothing more once the raw
+// sink outputs in flight ended, waited for at most 100 ms; the ROS 2 outputs
+// are disabled), then one grep-able line on stderr and in the log,
+// (b) the raw sinks are destroyed and their libraries shut down (RawSinkExit),
+// which finishes and publishes their records, waited for at most 2 s, and
+// (c) the process exits at once. No final record is written, so the run
+// cannot pass as complete. Callable from any thread.
 static void FCarlaEngine_StopOnStampClockError(const char *Code, const std::string &Detail)
 {
-  UE_LOG(LogCarla, Error, TEXT("stamp_clock error=%s detail=\"%s\". Shutting down."),
-      UTF8_TO_TCHAR(Code), UTF8_TO_TCHAR(Detail.c_str()));
-  fprintf(stderr, "stamp_clock error=%s detail=\"%s\"\n", Code, Detail.c_str());
+  const auto StopRos2 = []()
+  {
+#if defined(WITH_ROS2)
+    carla::ros2::ROS2::GetInstance()->DisableOutputs();
+#endif
+  };
+  const auto WriteErrorLine = [Code, &Detail]()
+  {
+    UE_LOG(LogCarla, Error, TEXT("stamp_clock error=%s detail=\"%s\". Shutting down."),
+        UTF8_TO_TCHAR(Code), UTF8_TO_TCHAR(Detail.c_str()));
+    fprintf(stderr, "stamp_clock error=%s detail=\"%s\"\n", Code, Detail.c_str());
+    fflush(stderr);
+  };
+#if PLATFORM_LINUX
+  const RawSinkExit::FFinishResult Finished =
+      RawSinkExit::Registry().FatalStop(StopRos2, WriteErrorLine, std::chrono::milliseconds(2000));
+  UE_LOG(LogCarla, Log,
+      TEXT("stamp_clock raw_sinks_finished=%llu libraries=%llu timed_out=%d stuck_outputs=%d"),
+      static_cast<unsigned long long>(Finished.Sinks),
+      static_cast<unsigned long long>(Finished.Libraries), Finished.bTimedOut ? 1 : 0,
+      Finished.StuckOutputs);
+  fprintf(stderr, "stamp_clock raw_sinks_finished=%llu libraries=%llu timed_out=%d stuck_outputs=%d\n",
+      static_cast<unsigned long long>(Finished.Sinks),
+      static_cast<unsigned long long>(Finished.Libraries), Finished.bTimedOut ? 1 : 0,
+      Finished.StuckOutputs);
   fflush(stderr);
+#else
+  StopRos2();
+  WriteErrorLine();
+#endif
   GLog->Flush();
   FPlatformMisc::RequestExit(true);
 }
@@ -1153,7 +1187,7 @@ bool FCarlaEngine::SetUpStampClock(const UCarlaSettings &Settings)
   // cue is needed, no further output goes out, and no final is written.
   Runtime->SetFatalHandler([](const std::string &Reason)
   {
-    carla::ros2::ROS2::GetInstance()->DisableOutputs();
+    // Stops every output first (before any log line), then exits.
     FCarlaEngine_StopOnStampClockError("fatal", Reason);
   });
   if (!Runtime->Start(&Error))

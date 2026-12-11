@@ -706,3 +706,202 @@ TEST(Ros2StampNs, RuntimeFinishHookRunsOnceBeforeFinal) {
   }
   EXPECT_EQ(cleared, 0);
 }
+
+namespace {
+
+// Ticks of 25 ms (40 Hz) with the wall clock in step with simulation time.
+void TickAt40Hz(StampClockRuntime &rt, uint32_t episode, uint64_t frame) {
+  const int64_t s = static_cast<int64_t>(frame) * 25'000'000;
+  ASSERT_TRUE(rt.OnTickAt(episode, frame, s, 100 * kSec + s, 1 * kSec + s).has_value());
+}
+
+bool SameInterval(const StampInterval &a, const StampInterval &b) {
+  return a.run_id == b.run_id && a.episode == b.episode && a.k == b.k && a.frame == b.frame &&
+         a.s_lo == b.s_lo && a.s_hi == b.s_hi && a.o_lo == b.o_lo && a.o_hi == b.o_hi &&
+         a.lo_unbounded == b.lo_unbounded;
+}
+
+// A map consumer that keeps what it is handed and counts its calls.
+struct Collector {
+  std::vector<StampInterval> got;
+  int calls = 0;
+  bool stop = false;
+  bool reject = false;
+  StampClockRuntime::MapConsumer Consumer() {
+    return [this](const std::vector<StampInterval> &ivs, std::string *reason) {
+      if (stop) return StampClockRuntime::MapDelivery::Gone;
+      ++calls;
+      if (reject) {
+        *reason = "rejected by the test";
+        return StampClockRuntime::MapDelivery::Rejected;
+      }
+      got.insert(got.end(), ivs.begin(), ivs.end());
+      return StampClockRuntime::MapDelivery::Taken;
+    };
+  }
+};
+
+}  // namespace
+
+TEST(Ros2StampNs, RuntimeMapIntervalsReachEveryConsumer) {
+  // Two pull cursors (e.g. two sinks) each get every interval once,
+  // whenever they ask: taking them for one does not take them from the other.
+  StampClockRuntime rt(WallConfig(), 7);
+  StampClockRuntime::MapCursor a, b;
+  std::vector<StampInterval> got_a, part;
+  for (uint64_t frame = 1; frame <= 4; ++frame) {
+    TickAt40Hz(rt, 1, frame);
+    ASSERT_TRUE(rt.TakeMapIntervals(&a, &part));
+    ASSERT_EQ(part.size(), 1u) << "frame " << frame;
+    got_a.insert(got_a.end(), part.begin(), part.end());
+    ASSERT_TRUE(rt.TakeMapIntervals(&a, &part));
+    EXPECT_TRUE(part.empty());  // nothing new: nothing again
+  }
+  std::vector<StampInterval> got_b;
+  ASSERT_TRUE(rt.TakeMapIntervals(&b, &got_b));
+  ASSERT_EQ(got_b.size(), 4u);
+  for (size_t i = 0; i < got_b.size(); ++i) {
+    EXPECT_TRUE(SameInterval(got_a[i], got_b[i])) << i;
+    EXPECT_EQ(got_b[i].k, i);
+    EXPECT_EQ(got_b[i].episode, 1u);
+    EXPECT_EQ(got_b[i].run_id, 7u);
+  }
+  EXPECT_TRUE(got_b[0].lo_unbounded);
+  EXPECT_FALSE(got_b[1].lo_unbounded);
+  EXPECT_EQ(got_b[1].s_lo, got_b[0].s_hi);
+  EXPECT_FALSE(rt.HasFatal());
+}
+
+TEST(Ros2StampNs, RuntimeMapIntervalsLateConsumerGetsTheKeptHistory) {
+  // A consumer that starts late (a sensor spawned after 3 s) gets the
+  // intervals the StampClock still keeps for lookups (the last history_ns
+  // of simulation time), in order, and from then on only the new ones.
+  StampClockRuntime rt(WallConfig(), 7);
+  Collector early;
+  ASSERT_TRUE(rt.AddMapConsumer(early.Consumer(), nullptr));
+  for (uint64_t frame = 1; frame <= 120; ++frame) TickAt40Hz(rt, 1, frame);
+  Collector late;
+  std::string error;
+  ASSERT_TRUE(rt.AddMapConsumer(late.Consumer(), &error)) << error;
+  const auto kept = late.got;
+  ASSERT_FALSE(kept.empty());
+  EXPECT_LT(kept.size(), 120u);
+  EXPECT_EQ(kept.back().k, 119u);
+  for (size_t i = 1; i < kept.size(); ++i) EXPECT_EQ(kept[i].k, kept[i - 1].k + 1);
+  // The kept span covers history_ns (2 s) back from the newest tick, exactly
+  // as the StampClock keeps it (the same intervals, not a copy).
+  EXPECT_LE(kept.front().s_lo, kept.back().s_hi - WallConfig().history_ns);
+  EXPECT_GE(kept.size() > 1 ? kept[1].s_lo : kept.front().s_lo,
+            kept.back().s_hi - WallConfig().history_ns);
+  TickAt40Hz(rt, 1, 121);
+  ASSERT_EQ(late.got.size(), kept.size() + 1);
+  EXPECT_EQ(late.got.back().k, 120u);
+  ASSERT_EQ(early.got.size(), 121u);
+  EXPECT_TRUE(SameInterval(late.got.back(), early.got.back()));
+}
+
+TEST(Ros2StampNs, RuntimeMapConsumerGetsEveryTickWhateverItsOwnRate) {
+  // A sensor with sensor_tick = 3 s runs once per 120 world ticks of 25 ms,
+  // longer than the 2 s history. Its sink is handed every interval anyway,
+  // one call per world tick, from OnTick: nothing depends on the sensor.
+  StampClockRuntime rt(WallConfig(), 7);
+  Collector sink;
+  ASSERT_TRUE(rt.AddMapConsumer(sink.Consumer(), nullptr));
+  for (uint64_t frame = 1; frame <= 400; ++frame) {
+    TickAt40Hz(rt, 1, frame);
+    ASSERT_EQ(sink.calls, static_cast<int>(frame));
+  }
+  ASSERT_EQ(sink.got.size(), 400u);
+  for (size_t i = 0; i < sink.got.size(); ++i) EXPECT_EQ(sink.got[i].k, i);
+  EXPECT_FALSE(rt.HasFatal());
+}
+
+TEST(Ros2StampNs, RuntimeMapCursorLeftBehindTheHistoryIsFatal) {
+  // A cursor polled only every 3 s (longer than the 2 s history) would
+  // skip intervals: that is a fatal error, never a silent jump to later k.
+  StampClockRuntime rt(WallConfig(), 7);
+  std::string fatal;
+  rt.SetFatalHandler([&](const std::string &reason) { fatal = reason; });
+  StampClockRuntime::MapCursor cursor;
+  std::vector<StampInterval> got;
+  TickAt40Hz(rt, 1, 1);
+  ASSERT_TRUE(rt.TakeMapIntervals(&cursor, &got));
+  ASSERT_EQ(got.size(), 1u);
+  for (uint64_t frame = 2; frame <= 121; ++frame) TickAt40Hz(rt, 1, frame);
+  EXPECT_FALSE(rt.TakeMapIntervals(&cursor, &got));
+  EXPECT_TRUE(got.empty());
+  EXPECT_TRUE(rt.HasFatal());
+  EXPECT_TRUE(Contains(fatal, "missed intervals")) << fatal;
+  EXPECT_TRUE(Contains(fatal, "k 1,")) << fatal;
+  EXPECT_EQ(cursor.k, 0u);  // the cursor stays
+}
+
+TEST(Ros2StampNs, RuntimeMapIntervalsStartOverAtAnEpisodeChange) {
+  // After an episode change only the new episode's intervals are handed
+  // out, from its unbounded interval 0 on (a sink drops the older episode).
+  StampClockRuntime rt(WallConfig(), 7);
+  Collector c;
+  ASSERT_TRUE(rt.AddMapConsumer(c.Consumer(), nullptr));
+  TickAt40Hz(rt, 1, 1);
+  TickAt40Hz(rt, 1, 2);
+  ASSERT_EQ(c.got.size(), 2u);
+  ASSERT_TRUE(rt.OnTickAt(2, 3, 50'000'000, 101 * kSec, 2 * kSec).has_value());
+  TickAt40Hz(rt, 2, 4);
+  ASSERT_EQ(c.got.size(), 4u);
+  EXPECT_EQ(c.got[2].episode, 2u);
+  EXPECT_EQ(c.got[2].k, 0u);
+  EXPECT_TRUE(c.got[2].lo_unbounded);
+  EXPECT_EQ(c.got[3].episode, 2u);
+  EXPECT_EQ(c.got[3].k, 1u);
+  // A pull cursor that took episode 1 and then missed episode 2's interval 0
+  // is behind: fatal. One that never asked gets episode 2 only.
+  StampClockRuntime::MapCursor fresh;
+  std::vector<StampInterval> all;
+  ASSERT_TRUE(rt.TakeMapIntervals(&fresh, &all));
+  ASSERT_EQ(all.size(), 2u);
+  EXPECT_TRUE(SameInterval(all[0], c.got[2]));
+  EXPECT_FALSE(rt.HasFatal());
+}
+
+TEST(Ros2StampNs, RuntimeMapIntervalsSkipATickThatDoesNotAdvance) {
+  // A tick that does not advance makes no interval: the consumer is not called.
+  StampClockRuntime rt(WallConfig(), 7);
+  Collector c;
+  ASSERT_TRUE(rt.AddMapConsumer(c.Consumer(), nullptr));
+  TickAt40Hz(rt, 1, 2);
+  ASSERT_EQ(c.calls, 1);
+  ASSERT_TRUE(rt.OnTickAt(1, 3, 50'000'000, 100 * kSec + 75'000'000, 1 * kSec + 75'000'000));
+  EXPECT_EQ(c.calls, 1);
+}
+
+TEST(Ros2StampNs, RuntimeMapConsumerGoneOrRejected) {
+  // A consumer that stopped (its sink was destroyed) is dropped; one that
+  // rejects the intervals fails the run, and the tick outputs nothing.
+  StampClockRuntime rt(WallConfig(), 7);
+  int handled = 0;
+  rt.SetFatalHandler([&](const std::string &) { ++handled; });
+  Collector gone, bad;
+  ASSERT_TRUE(rt.AddMapConsumer(gone.Consumer(), nullptr));
+  TickAt40Hz(rt, 1, 1);
+  EXPECT_EQ(rt.MapConsumerCount(), 1u);
+  gone.stop = true;
+  TickAt40Hz(rt, 1, 2);
+  EXPECT_EQ(rt.MapConsumerCount(), 0u);
+  ASSERT_TRUE(rt.AddMapConsumer(bad.Consumer(), nullptr));
+  bad.reject = true;
+  EXPECT_FALSE(rt.OnTickAt(1, 3, 75'000'000, 100 * kSec + 75'000'000, 1 * kSec + 75'000'000)
+                   .has_value());
+  EXPECT_TRUE(rt.HasFatal());
+  EXPECT_EQ(handled, 1);
+  EXPECT_EQ(rt.MapConsumerCount(), 0u);
+  // Rejected at registration: not kept.
+  StampClockRuntime rt2(WallConfig(), 8);
+  TickAt40Hz(rt2, 1, 1);
+  Collector refuses;
+  refuses.reject = true;
+  std::string error;
+  EXPECT_FALSE(rt2.AddMapConsumer(refuses.Consumer(), &error));
+  EXPECT_EQ(error, "rejected by the test");
+  EXPECT_EQ(rt2.MapConsumerCount(), 0u);
+  EXPECT_TRUE(rt2.HasFatal());
+}

@@ -7,6 +7,7 @@
 #include "Carla/Sensor/InertialMeasurementUnitHighPrecision.h"
 #include "Carla.h"
 #include "Carla/Actor/ActorBlueprintFunctionLibrary.h"
+#include "Carla/Game/CarlaEpisode.h"
 #include "Carla/Game/CarlaStatics.h"
 
 // UE5 engine/physics headers: repo convention uses the (no-op) UE header guard.
@@ -27,7 +28,16 @@
 // raw sink is Linux only, so include it there.
 #include "carla/ros2/publishers/ImuMath.h"
 #endif
+#if PLATFORM_LINUX && defined(WITH_ROS2)
+#include "Carla/Sensor/RawSinkTimeMap.h"
+#endif
 #include <util/enable-ue4-macros.h>
+
+#if PLATFORM_LINUX
+#include "Carla/Sensor/RawSinkExit.h"
+#endif
+
+#include <string>
 
 AInertialMeasurementUnitHighPrecision::AInertialMeasurementUnitHighPrecision(
     const FObjectInitializer &ObjectInitializer)
@@ -134,6 +144,42 @@ void AInertialMeasurementUnitHighPrecision::StartRawSinkOnce()
     return;
   }
 
+#if defined(WITH_ROS2)
+  // Wall stamp mode: the sink must take the run's stamp map (optional export,
+  // looked up in wall mode only). A library without it is refused here,
+  // before its sink is created: the run fails (fatal error).
+  const UCarlaEpisode *StampEpisode = UCarlaStatics::GetCurrentEpisode(GetWorld());
+  if (carla::ros2::StampClockRuntime *Clock =
+          (StampEpisode != nullptr) ? StampEpisode->GetStampClock() : nullptr)
+  {
+    RawSinkTimeMapFeed = new RawSinkTimeMap::FFeed();
+    std::string Error;
+    if (!RawSinkTimeMapFeed->Start(Clock, std::string(TCHAR_TO_UTF8(*GetName())),
+            "carla_imu_raw_sink_set_time_map_v1",
+            [this](const char *Export)
+            {
+              return FPlatformProcess::GetDllExport(RawSinkDll, UTF8_TO_TCHAR(Export));
+            },
+            &Error))
+    {
+      UE_LOG(LogCarla, Error,
+          TEXT("%s: raw sink '%s' refused in wall stamp mode: %s"),
+          *GetName(), *RawSinkLibrary, UTF8_TO_TCHAR(Error.c_str()));
+      StopRawSink();
+      return;
+    }
+  }
+#endif
+
+  // Reserved before the sink is created: a fatal error that comes meanwhile
+  // waits for it (and destroys it) before it shuts any library down.
+  RawSinkEntry = RawSinkExit::Registry().Reserve();
+  if (!RawSinkEntry)
+  {
+    // A fatal error is stopping the server: no new sink.
+    StopRawSink();
+    return;
+  }
   RawSinkLogName = new FString(GetName());
   char ErrorText[512] = {0};
   RawSink = Create(TCHAR_TO_UTF8(*RawSinkConfig), &RawSinkLog, RawSinkLogName,
@@ -146,6 +192,39 @@ void AInertialMeasurementUnitHighPrecision::StartRawSinkOnce()
     StopRawSink();
     return;
   }
+  {
+    // From now on the registry alone destroys the sink (the sensor's stop or
+    // a fatal error, exactly once) and owns the log callback's user data,
+    // freed after the destroy. Every sample goes through the entry.
+    FString *const LogName = RawSinkLogName;
+    RawSinkLogName = nullptr;
+    const carla_imu_raw_sink_destroy_fn Destroy = RawSinkDestroy;
+    if (!RawSinkExit::Registry().Activate(RawSinkEntry, RawSink,
+            [Destroy](void *Handle) { Destroy(Handle); }, [LogName]() { delete LogName; }))
+    {
+      // A fatal error stopped the outputs meanwhile: the sink is destroyed.
+      StopRawSink();
+      return;
+    }
+  }
+#if defined(WITH_ROS2)
+  if (RawSinkTimeMapFeed != nullptr)
+  {
+    // Wall stamp mode: from now on the sink is handed the stamp map on every
+    // world tick, starting with the kept intervals.
+    const UCarlaEpisode *StampEpisode = UCarlaStatics::GetCurrentEpisode(GetWorld());
+    std::string Error;
+    if (!RawSinkTimeMapFeed->Attach(
+            (StampEpisode != nullptr) ? StampEpisode->GetStampClock() : nullptr, RawSinkEntry,
+            std::string(TCHAR_TO_UTF8(*GetName())), &Error))
+    {
+      UE_LOG(LogCarla, Error, TEXT("%s: %s; raw sink stopped."),
+          *GetName(), UTF8_TO_TCHAR(Error.c_str()));
+      StopRawSink();
+      return;
+    }
+  }
+#endif
   UE_LOG(LogCarla, Log, TEXT("%s: raw sink '%s' started"), *GetName(), *RawSinkLibrary);
 #else
   UE_LOG(LogCarla, Error,
@@ -170,11 +249,21 @@ bool AInertialMeasurementUnitHighPrecision::IsStreamEnabledForRos()
 
 void AInertialMeasurementUnitHighPrecision::StopRawSink()
 {
-  if (RawSink != nullptr && RawSinkDestroy != nullptr)
+#if PLATFORM_LINUX && defined(WITH_ROS2)
+  // Before the sink goes: the stamp map is never handed to it again.
+  delete RawSinkTimeMapFeed;
+#endif
+  RawSinkTimeMapFeed = nullptr;
+#if PLATFORM_LINUX
+  if (RawSinkEntry)
   {
-    // Joins the sink's threads; its log callback is not called after this.
-    RawSinkDestroy(RawSink);
+    // Destroys the sink (joins its threads; its log callback is not called
+    // after this), or waits until the destroy a fatal error started is done.
+    // An entry whose sink was never created is abandoned.
+    RawSinkExit::Registry().RemoveSink(RawSinkEntry);
+    RawSinkEntry.reset();
   }
+#endif
   RawSink = nullptr;
   RawSinkPush = nullptr;
   RawSinkDestroy = nullptr;
@@ -319,7 +408,7 @@ void AInertialMeasurementUnitHighPrecision::PublishSubstepSample(
   auto DataStream = GetDataStream(*this);
 
 #if PLATFORM_LINUX
-  if (RawSink != nullptr)
+  if (RawSinkEntry)
   {
     // Same CARLA -> REP-103 conversion as the ROS 2 IMU publisher, so the sink
     // receives exactly what the topic would have carried.
@@ -332,7 +421,9 @@ void AInertialMeasurementUnitHighPrecision::PublishSubstepSample(
       RawSample.gyro_radps[Axis] = Gyro[Axis];
       RawSample.accel_mps2[Axis] = Accel[Axis];
     }
-    RawSinkPush(RawSink, &RawSample);
+    // Nothing reaches the sink once it is being destroyed or a fatal error
+    // stopped the outputs.
+    RawSinkEntry->Use([this, &RawSample](void *Handle) { RawSinkPush(Handle, &RawSample); });
   }
 #endif
 

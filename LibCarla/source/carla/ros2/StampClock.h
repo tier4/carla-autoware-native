@@ -389,6 +389,20 @@ public:
     return out;
   }
 
+  // Read only: the kept intervals (the lookup history of the current
+  // episode) after interval k of `episode`, oldest first; all of them when
+  // `after` is false or `episode` is not the current one. Unlike
+  // DrainNewIntervals it takes nothing away, so any number of readers can
+  // follow the map with their own (after, episode, k).
+  std::vector<StampInterval> KeptIntervalsAfter(bool after, uint32_t episode, uint64_t k) const {
+    std::vector<StampInterval> out;
+    for (const StampInterval &iv : _intervals) {
+      if (after && iv.episode == episode && iv.k <= k) continue;
+      out.push_back(iv);
+    }
+    return out;
+  }
+
   std::vector<StampInterval> DrainNewIntervals() {
     std::vector<StampInterval> out;
     out.swap(_new_intervals);
