@@ -581,7 +581,7 @@ TEST(Ros2StampNs, RuntimeReportsLogFailureOnceAndWritesNoFinal) {
   std::string error;
   ASSERT_TRUE(rt.Start(&error)) << error;
   rt.OnTickAt(1, 1, kS0, 100 * kSec, 1 * kSec);
-  rt.WriteCapture(CaptureRecord{1, "bad name", 1, 1, 0, 0, 0, 0, 0});  // invalid name
+  rt.WriteCapture(CaptureRecord{1, "bad name", 1, 1, 0, 0, 0, 0, 0, 1, 1});  // invalid name
   std::string reason;
   ASSERT_TRUE(rt.TakeLogError(&reason));
   EXPECT_TRUE(Contains(reason, "lidar name")) << reason;
@@ -602,8 +602,8 @@ TEST(Ros2StampNs, RuntimeWithClockDrainsEventsAndCountsCaptures) {
   // A lookup past the latest interval raises an event inside WithClock.
   const int64_t o = rt.WithClock([](StampClock &c) { return c.Lookup(2 * kSec).stamp_ns; });
   EXPECT_EQ(o, 2 * kSec + 100 * kSec - kS0);
-  rt.WriteCapture(CaptureRecord{1, "top", 1, 1, 0, 0, 0, 0, 0});
-  rt.WriteCapture(CaptureRecord{1, "top", 2, 1, 0, 0, 0, 0, 0});
+  rt.WriteCapture(CaptureRecord{1, "top", 1, 1, 0, 0, 0, 0, 0, 1, 10});
+  rt.WriteCapture(CaptureRecord{1, "top", 2, 1, 0, 0, 0, 0, 0, 11, 10});
   ASSERT_TRUE(rt.Finish(&error)) << error;
   const auto events = ReadLines(dir.path / "events.log");
   ASSERT_EQ(events.size(), 1u);
@@ -646,6 +646,20 @@ TEST(Ros2StampNs, RuntimeCaptureIdsArePerRunAndPerLidar) {
   EXPECT_EQ(run2.NextCaptureId("a"), 1u);
 }
 
+TEST(Ros2StampNs, RuntimeUdpSequencesArePerRunAndPerLidar) {
+  StampClockRuntime run1(WallConfig(), 1);
+  // Each capture takes the next `packets` numbers of its lidar, from 1; they wrap around 2^32.
+  EXPECT_EQ(run1.TakeUdpSequence("a", 1800), 1u);
+  EXPECT_EQ(run1.TakeUdpSequence("a", 1800), 1801u);
+  EXPECT_EQ(run1.TakeUdpSequence("b", 900), 1u);
+  EXPECT_EQ(run1.TakeUdpSequence("a", 4294967295u - 3600), 3601u);
+  EXPECT_EQ(run1.TakeUdpSequence("a", 10), 0u);  // 3601 + (2^32 - 1 - 3600) = 2^32 -> 0
+  EXPECT_EQ(run1.TakeUdpSequence("a", 1), 10u);
+  // Another run starts again at 1: the numbering belongs to the run.
+  StampClockRuntime run2(WallConfig(), 2);
+  EXPECT_EQ(run2.TakeUdpSequence("a", 5), 1u);
+}
+
 TEST(Ros2StampNs, RuntimeCountsFailedCapturesInFinal) {
   TempDir dir;
   ASSERT_FALSE(dir.path.empty());
@@ -681,6 +695,7 @@ TEST(Ros2StampNs, RuntimeFinishHookRunsOnceBeforeFinal) {
       c.episode = 1;
       c.lidar = "late";
       c.capture_id = 1;
+      c.udp_seq_count = 1;
       rt.WriteCapture(c);
     });
     ASSERT_TRUE(rt.Finish(&error)) << error;

@@ -25,6 +25,11 @@ namespace RGLDynLoader
     // packet time offset of the UDP extension) resolved. Older libraries lack it.
     bool IsUdpTimeOffsetAvailable();
 
+    // True when the optional rgl_node_points_udp_publish_get_sequence_range and
+    // rgl_node_points_udp_publish_set_next_sequence (UDP sequence numbers of the packets of each capture) both
+    // resolved. Older libraries lack them.
+    bool IsUdpSequenceRangeAvailable();
+
     // Hooks run right before every wrapped call that synchronizes all RGL graphs (rgl_scene_set_time and the
     // mesh and entity calls): the wall stamp mode settles its UDP captures there, before such a call could take
     // the error of a UDP node away. One hook per owner; a hook's own RGL calls do not run the hooks again.
@@ -34,8 +39,9 @@ namespace RGLDynLoader
     // Test seam: called with the value of every rgl_scene_set_time (nullptr clears it).
     void SetSceneTimeTraceForTest(std::function<void(uint64_t)> Trace);
 
-    // Test seam: resolves the UDP extension's entry points rgl_get_extension_info and
-    // rgl_node_points_udp_publish_set_time_offset from the shared object LibPath instead of the loaded library
+    // Test seam: resolves the UDP extension's entry points rgl_get_extension_info,
+    // rgl_node_points_udp_publish_set_time_offset, rgl_node_points_udp_publish_get_sequence_range and
+    // rgl_node_points_udp_publish_set_next_sequence from the shared object LibPath instead of the loaded library
     // (as an older library would leave them); nullptr resolves them from the loaded library again. False if
     // LibPath cannot be opened.
     bool UseUdpSymbolsFromForTest(const char* LibPath);

@@ -159,6 +159,14 @@ static fn_rgl_node_points_udp_publish_t fn_rgl_node_points_udp_publish = nullptr
 typedef rgl_status_t (*fn_rgl_node_points_udp_publish_set_time_offset_t)(rgl_node_t, uint64_t, int64_t);
 static fn_rgl_node_points_udp_publish_set_time_offset_t fn_rgl_node_points_udp_publish_set_time_offset = nullptr;
 
+// 29c. rgl_node_points_udp_publish_get_sequence_range (optional, newer UDP extensions)
+typedef rgl_status_t (*fn_rgl_node_points_udp_publish_get_sequence_range_t)(rgl_node_t, uint64_t*, uint32_t*, uint32_t*);
+static fn_rgl_node_points_udp_publish_get_sequence_range_t fn_rgl_node_points_udp_publish_get_sequence_range = nullptr;
+
+// 29d. rgl_node_points_udp_publish_set_next_sequence (optional, newer UDP extensions)
+typedef rgl_status_t (*fn_rgl_node_points_udp_publish_set_next_sequence_t)(rgl_node_t, uint32_t);
+static fn_rgl_node_points_udp_publish_set_next_sequence_t fn_rgl_node_points_udp_publish_set_next_sequence = nullptr;
+
 // ---------------------------------------------------------------------------
 // Hooks before the calls that synchronize every RGL graph (see RGLDynLoader.h)
 // ---------------------------------------------------------------------------
@@ -448,6 +456,21 @@ rgl_status_t rgl_node_points_udp_publish_set_time_offset(
     return fn_rgl_node_points_udp_publish_set_time_offset(node, capture_id, offset_ns);
 }
 
+// 29c. rgl_node_points_udp_publish_get_sequence_range
+rgl_status_t rgl_node_points_udp_publish_get_sequence_range(
+    rgl_node_t node, uint64_t* out_capture_id, uint32_t* out_first_sequence, uint32_t* out_packet_count)
+{
+    if (!fn_rgl_node_points_udp_publish_get_sequence_range) return RGL_INVALID_STATE;
+    return fn_rgl_node_points_udp_publish_get_sequence_range(node, out_capture_id, out_first_sequence, out_packet_count);
+}
+
+// 29d. rgl_node_points_udp_publish_set_next_sequence
+rgl_status_t rgl_node_points_udp_publish_set_next_sequence(rgl_node_t node, uint32_t next_sequence)
+{
+    if (!fn_rgl_node_points_udp_publish_set_next_sequence) return RGL_INVALID_STATE;
+    return fn_rgl_node_points_udp_publish_set_next_sequence(node, next_sequence);
+}
+
 // 30. rgl_get_extension_info
 rgl_status_t rgl_get_extension_info(rgl_extension_t extension, int32_t* out_available)
 {
@@ -489,6 +512,17 @@ rgl_status_t rgl_entity_set_pose_world(rgl_entity_t entity, const rgl_mat3x4f* p
 static fn_rgl_node_points_udp_publish_set_time_offset_t ResolveUdpTimeOffset(void* Lib)
 {
     return (fn_rgl_node_points_udp_publish_set_time_offset_t)dlsym(Lib, "rgl_node_points_udp_publish_set_time_offset");
+}
+
+// The optional per-capture UDP sequence range of newer UDP extensions (nullptr in older libraries).
+static fn_rgl_node_points_udp_publish_get_sequence_range_t ResolveUdpSequenceRange(void* Lib)
+{
+    return (fn_rgl_node_points_udp_publish_get_sequence_range_t)dlsym(Lib, "rgl_node_points_udp_publish_get_sequence_range");
+}
+
+static fn_rgl_node_points_udp_publish_set_next_sequence_t ResolveUdpNextSequence(void* Lib)
+{
+    return (fn_rgl_node_points_udp_publish_set_next_sequence_t)dlsym(Lib, "rgl_node_points_udp_publish_set_next_sequence");
 }
 
 #define LOAD_FN(name) \
@@ -549,6 +583,8 @@ bool RGLDynLoader::Load(const char* LibPath)
     // Optional: absent in older UDP extensions, so no warning (the wall stamp
     // mode refuses UDP outputs without it; see RGLUdpStamp.h).
     fn_rgl_node_points_udp_publish_set_time_offset = ResolveUdpTimeOffset(Handle);
+    fn_rgl_node_points_udp_publish_get_sequence_range = ResolveUdpSequenceRange(Handle);
+    fn_rgl_node_points_udp_publish_set_next_sequence = ResolveUdpNextSequence(Handle);
 
     if (!allResolved)
     {
@@ -604,6 +640,8 @@ void RGLDynLoader::Unload()
     fn_rgl_mesh_set_restposes = nullptr;
     fn_rgl_entity_set_pose_world = nullptr;
     fn_rgl_node_points_udp_publish_set_time_offset = nullptr;
+    fn_rgl_node_points_udp_publish_get_sequence_range = nullptr;
+    fn_rgl_node_points_udp_publish_set_next_sequence = nullptr;
 }
 
 bool RGLDynLoader::IsLoaded()
@@ -619,6 +657,12 @@ bool RGLDynLoader::IsSkeletalApiAvailable()
 bool RGLDynLoader::IsUdpTimeOffsetAvailable()
 {
     return fn_rgl_node_points_udp_publish_set_time_offset != nullptr;
+}
+
+bool RGLDynLoader::IsUdpSequenceRangeAvailable()
+{
+    return fn_rgl_node_points_udp_publish_get_sequence_range != nullptr &&
+           fn_rgl_node_points_udp_publish_set_next_sequence != nullptr;
 }
 
 void RGLDynLoader::AddBeforeSyncAll(const void* Owner, std::function<void()> Hook)
@@ -662,6 +706,8 @@ bool RGLDynLoader::UseUdpSymbolsFromForTest(const char* LibPath)
     // The same resolution as Load for the UDP extension's optional entry points.
     fn_rgl_get_extension_info = From ? (fn_rgl_get_extension_info_t)dlsym(From, "rgl_get_extension_info") : nullptr;
     fn_rgl_node_points_udp_publish_set_time_offset = From ? ResolveUdpTimeOffset(From) : nullptr;
+    fn_rgl_node_points_udp_publish_get_sequence_range = From ? ResolveUdpSequenceRange(From) : nullptr;
+    fn_rgl_node_points_udp_publish_set_next_sequence = From ? ResolveUdpNextSequence(From) : nullptr;
     return true;
 }
 

@@ -1,11 +1,14 @@
 // Copyright (c) 2026 RGL Integration for CARLA.
 // Wall stamp mode of the UDP packets (RGLUdpStamp.h, FRGLBackendImpl).
 // Logic (no world, no GPU): the span follows the ray count, capture ids belong to the run and run on across a jump
-// of the stamp map, a dropped capture takes no id, a failed one leaves a gap and is counted, and the wall checks.
+// of the stamp map, a dropped capture takes no id, a failed one leaves a gap and is counted, a capture line names the
+// UDP sequence numbers of its packets (only those of its own capture, at least one), and the wall checks.
 // Backend (game world, RGL library with the UDP extension): CreateSession refuses an older library (no UDP
-// extension; or the UDP extension without the time offset API: a stub built with cc, or named by RGL_OLD_UDP_STUB)
-// and a second output to the same destination; two sensors ticked in one frame take the frame's scene time, set
-// their offsets before their graphs run, share k and o_c, and are recorded only once their runs are settled.
+// extension; the UDP extension without the time offset API; or with it but without the sequence range API: stubs
+// built with cc, or named by RGL_OLD_UDP_STUB / RGL_OLD_UDP_STUB_NO_SEQUENCE) and a second output to the same
+// destination; two sensors ticked in one frame take the frame's scene time, set their offsets before their graphs
+// run, share k and o_c, are recorded only once their runs are settled, and their lines name consecutive ranges of
+// UDP sequence numbers, one per packet sent; a sensor spawned again to the same destination continues the numbering.
 
 #include <util/ue-header-guard-begin.h>
 #include "CoreMinimal.h"
@@ -79,6 +82,10 @@ static std::vector<std::string> ReadLines(const fs::path& P)
 }
 
 static bool Has(const std::string& S, const std::string& Part) { return S.find(Part) != std::string::npos; }
+static bool EndsWith(const std::string& S, const std::string& Tail)
+{
+    return S.size() >= Tail.size() && S.compare(S.size() - Tail.size(), Tail.size(), Tail) == 0;
+}
 
 // A stand-in for an older RGL library: the UDP extension is there (rgl_get_extension_info reports it), the time
 // offset API (rgl_node_points_udp_publish_set_time_offset) is not.
@@ -90,27 +97,40 @@ static const char* const kOldUdpStubSource =
     "                                int port) { (void)node; (void)model; (void)mode; (void)d; (void)s; (void)port;\n"
     "                                return 0; }\n";
 
-// The older-library stub as a shared object: the file named by RGL_OLD_UDP_STUB when it is set, otherwise built
-// from kOldUdpStubSource with the C compiler ($CC, or cc) into Dir. Empty, with the reason in Why, when there is
-// none (the caller fails the test; it never passes without the stub).
-[[maybe_unused]] static std::string OldUdpStub(const fs::path& Dir, std::string& Why)
+// A stand-in for a library between the two: it has the time offset API, not the sequence range API
+// (rgl_node_points_udp_publish_get_sequence_range).
+static const char* const kNoSequenceUdpStubSource =
+    "#include <stdint.h>\n"
+    "int rgl_get_extension_info(int extension, int32_t* out_available)\n"
+    "{ (void)extension; if (out_available) *out_available = 1; return 0; }\n"
+    "int rgl_node_points_udp_publish(void** node, const void* model, int mode, const char* d, const char* s,\n"
+    "                                int port) { (void)node; (void)model; (void)mode; (void)d; (void)s; (void)port;\n"
+    "                                return 0; }\n"
+    "int rgl_node_points_udp_publish_set_time_offset(void* node, uint64_t capture_id, int64_t offset_ns)\n"
+    "{ (void)node; (void)capture_id; (void)offset_ns; return 0; }\n";
+
+// An older-library stub as a shared object: the file named by the environment variable EnvVar when it is set,
+// otherwise built from Source with the C compiler ($CC, or cc) into Dir as lib<Name>.so. Empty, with the reason in
+// Why, when there is none (the caller fails the test; it never passes without the stub).
+[[maybe_unused]] static std::string UdpStub(const fs::path& Dir, const char* EnvVar, const std::string& Name,
+                                            const char* Source, std::string& Why)
 {
-    if (const char* Given = std::getenv("RGL_OLD_UDP_STUB"); Given && *Given)
+    if (const char* Given = std::getenv(EnvVar); Given && *Given)
     {
         std::error_code Ec;
         if (!fs::is_regular_file(Given, Ec))
         {
-            Why = std::string("RGL_OLD_UDP_STUB=") + Given + " is not a file";
+            Why = std::string(EnvVar) + "=" + Given + " is not a file";
             return {};
         }
         return Given;
     }
-    const fs::path Src = Dir / "rgl_udp_ext_without_time_offset.c";
-    const fs::path So = Dir / "librgl_udp_ext_without_time_offset.so";
-    const fs::path Log = Dir / "rgl_udp_ext_without_time_offset.log";
+    const fs::path Src = Dir / (Name + ".c");
+    const fs::path So = Dir / ("lib" + Name + ".so");
+    const fs::path Log = Dir / (Name + ".log");
     {
         std::ofstream Out(Src);
-        Out << kOldUdpStubSource;
+        Out << Source;
         if (!Out)
         {
             Why = "cannot write " + Src.string();
@@ -127,10 +147,23 @@ static const char* const kOldUdpStubSource =
         std::ifstream In(Log);
         const std::string Out((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
         Why = "could not build the older-library stub (" + Cmd + ", status " + std::to_string(Rc) +
-              "); set RGL_OLD_UDP_STUB to a prebuilt one: " + Out;
+              "); set " + EnvVar + " to a prebuilt one: " + Out;
         return {};
     }
     return So.string();
+}
+
+// The UDP extension without the time offset API.
+[[maybe_unused]] static std::string OldUdpStub(const fs::path& Dir, std::string& Why)
+{
+    return UdpStub(Dir, "RGL_OLD_UDP_STUB", "rgl_udp_ext_without_time_offset", kOldUdpStubSource, Why);
+}
+
+// The UDP extension with the time offset API, without the sequence range API.
+[[maybe_unused]] static std::string NoSequenceUdpStub(const fs::path& Dir, std::string& Why)
+{
+    return UdpStub(Dir, "RGL_OLD_UDP_STUB_NO_SEQUENCE", "rgl_udp_ext_without_sequence_range",
+                   kNoSequenceUdpStubSource, Why);
 }
 
 // The first model of the table, dual return (the usual configuration): 1800 packets for 1800 x 128 rays.
@@ -142,6 +175,7 @@ static RGLUdpStamp::FWallUdpRequest GoodRequest()
     RGLUdpStamp::FWallUdpRequest Q;
     Q.bExtensionAvailable = true;
     Q.bOffsetApiAvailable = true;
+    Q.bSequenceApiAvailable = true;
     Q.Model = "HesaiPandar128E4X";
     Q.ReturnModeLower = "last_strongest";
     Q.bFov360 = true;
@@ -191,7 +225,12 @@ bool FCaptureIdsRunOnAcrossAJumpTest::RunTest(const FString& Parameters)
     const std::string Name = "udp-127.0.0.1-2321";
 
     auto Sent = [&](int64_t TBase) {
-        const RGLUdpStamp::FCapture C = RGLUdpStamp::Prepare(Rt, 1, Name, TBase, Span);
+        RGLUdpStamp::FCapture C = RGLUdpStamp::Prepare(Rt, 1, Name, TBase, Span, 1800);
+        if (C.bSend)
+        {
+            TestTrue(TEXT("packets named"),
+                     RGLUdpStamp::AttachUdpSequence(C, C.Record.capture_id, C.SeqFirst, C.SeqCount).empty());
+        }
         RGLUdpStamp::Commit(Rt, C);
         return C;
     };
@@ -202,7 +241,7 @@ bool FCaptureIdsRunOnAcrossAJumpTest::RunTest(const FString& Parameters)
     const RGLUdpStamp::FCapture C2 = Sent(75 * kMs);
     TestTrue(TEXT("tick 3"), Rt.OnTickAt(1, 3, 100 * kMs, kW0 + 250 * kMs, kM0 + 50 * kMs).has_value());
     // A capture whose output failed after it took its id: no line, a gap, counted.
-    const RGLUdpStamp::FCapture Failed = RGLUdpStamp::Prepare(Rt, 1, Name, 100 * kMs, Span);
+    const RGLUdpStamp::FCapture Failed = RGLUdpStamp::Prepare(Rt, 1, Name, 100 * kMs, Span, 1800);
     RGLUdpStamp::Fail(Rt, Failed);
     const RGLUdpStamp::FCapture C4 = Sent(100 * kMs);
     TestTrue(TEXT("all sent"), C1.bSend && C2.bSend && Failed.bSend && C4.bSend);
@@ -213,12 +252,21 @@ bool FCaptureIdsRunOnAcrossAJumpTest::RunTest(const FString& Parameters)
     // A new episode: simulation time restarts at 50 ms, so s_min = 50 ms - back_ns < 0. A capture based before
     // s_min is dropped (episode_drop) and takes no id; the next one continues the ids.
     TestTrue(TEXT("tick 4 (episode 2)"), Rt.OnTickAt(2, 4, 50 * kMs, kW0 + 275 * kMs, kM0 + 75 * kMs).has_value());
-    const RGLUdpStamp::FCapture Dropped = RGLUdpStamp::Prepare(Rt, 2, Name, -60 * kMs, Span);
+    const RGLUdpStamp::FCapture Dropped = RGLUdpStamp::Prepare(Rt, 2, Name, -60 * kMs, Span, 1800);
     TestFalse(TEXT("capture before s_min is not sent"), Dropped.bSend);
     RGLUdpStamp::Commit(Rt, Dropped);   // no-op for a dropped capture
     RGLUdpStamp::Fail(Rt, Dropped);     // no-op as well
-    const RGLUdpStamp::FCapture C5 = RGLUdpStamp::Prepare(Rt, 2, Name, 50 * kMs, Span);
+    RGLUdpStamp::FCapture C5 = RGLUdpStamp::Prepare(Rt, 2, Name, 50 * kMs, Span, 1800);
     TestTrue(TEXT("capture at s_0 is sent"), C5.bSend);
+    TestTrue(TEXT("packets of capture 5 named"), RGLUdpStamp::AttachUdpSequence(C5, 5, C5.SeqFirst, 1800).empty());
+    // One UDP numbering per destination for the run: the failed capture's numbers are not given again, a dropped
+    // capture takes none, and the new episode continues.
+    const uint32_t Firsts[] = {C1.SeqFirst, C2.SeqFirst, Failed.SeqFirst, C4.SeqFirst, C5.SeqFirst};
+    for (int i = 0; i < 5; ++i)
+    {
+        TestEqual(*FString::Printf(TEXT("sequence of the capture with id %d"), i + 1), static_cast<int64>(Firsts[i]),
+                  static_cast<int64>(1 + 1800 * i));
+    }
     RGLUdpStamp::Commit(Rt, C5);
     // The new episode starts strictly after the latest point time sent in the old one.
     TestTrue(TEXT("after the old episode"), 50 * kMs + C5.OffsetNs > 100 * kMs + C4.OffsetNs + Span.MaxDF);
@@ -255,6 +303,9 @@ bool FWallChecksTest::RunTest(const FString& Parameters)
     Q = GoodRequest();
     Q.bOffsetApiAvailable = false;
     TestFalse(TEXT("no time offset API: refused"), RGLUdpStamp::CheckWallSupport(Q).empty());
+    Q = GoodRequest();
+    Q.bSequenceApiAvailable = false;
+    TestFalse(TEXT("no sequence range API: refused"), RGLUdpStamp::CheckWallSupport(Q).empty());
     Q = GoodRequest();
     Q.Model = "";
     TestFalse(TEXT("no model: refused"), RGLUdpStamp::CheckWallSupport(Q).empty());
@@ -297,6 +348,122 @@ bool FWallChecksTest::RunTest(const FString& Parameters)
         Q.Port = Port;
         TestTrue(*FString::Printf(TEXT("port %d: accepted"), static_cast<int32>(Port)),
                  RGLUdpStamp::CheckWallSupport(Q).empty());
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCaptureNamesItsPacketsTest, "CarlaRGL.StampClock.CaptureNamesItsPackets",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FCaptureNamesItsPacketsTest::RunTest(const FString& Parameters)
+{
+    FTempDir Dir;
+    if (!TestFalse(TEXT("temp dir"), Dir.Path.empty())) return false;
+    carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 13);
+    std::string Error;
+    if (!TestTrue(TEXT("start"), Rt.Start(&Error))) return false;
+    const RGLUdpStamp::FSpan Span = *RGLUdpStamp::SpanFor(Timing128Dual(), kRays128);
+    const std::string Name = "udp-127.0.0.1-2321";
+    TestTrue(TEXT("tick 1"), Rt.OnTickAt(1, 1, 50 * kMs, kW0, kM0).has_value());
+
+    // Capture 1: the range of its own execution, the one it took, is attached and written.
+    RGLUdpStamp::FCapture C1 = RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 1800);
+    TestEqual(TEXT("capture 1 takes 1.."), static_cast<int64>(C1.SeqFirst), static_cast<int64>(1));
+    TestTrue(TEXT("capture 1: named"), RGLUdpStamp::AttachUdpSequence(C1, 1, 1, 1800).empty());
+    RGLUdpStamp::Commit(Rt, C1);
+    // Capture 2: the report is of another execution (capture 1 again): not named, record unchanged -> Fail.
+    RGLUdpStamp::FCapture C2 = RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 1800);
+    const std::string Stale = RGLUdpStamp::AttachUdpSequence(C2, 1, 1, 1800);
+    TestTrue(*FString::Printf(TEXT("capture 2: a report of capture 1 is refused (%s)"), UTF8_TO_TCHAR(Stale.c_str())),
+             Has(Stale, "reported capture 1, not 2"));
+    TestEqual(TEXT("capture 2: count untouched"), static_cast<int64>(C2.Record.udp_seq_count), static_cast<int64>(0));
+    // ... nor a report of its own id with other numbers than those it took (e.g. a node that restarted at 1).
+    const std::string Other = RGLUdpStamp::AttachUdpSequence(C2, 2, 1, 1800);
+    TestTrue(*FString::Printf(TEXT("capture 2: other numbers are refused (%s)"), UTF8_TO_TCHAR(Other.c_str())),
+             Has(Other, "which took 1801 +1800"));
+    TestTrue(TEXT("capture 2: other count is refused"), !RGLUdpStamp::AttachUdpSequence(C2, 2, 1801, 1799).empty());
+    RGLUdpStamp::Fail(Rt, C2);
+    // Capture 3: its execution sent nothing (or not all): not named -> Fail. It takes numbers up to just below the
+    // top of the 32-bit range.
+    RGLUdpStamp::FCapture C3 = RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 4294967280u - 3601);
+    const std::string None = RGLUdpStamp::AttachUdpSequence(C3, 3, C3.SeqFirst, 0);
+    TestTrue(*FString::Printf(TEXT("capture 3: no packets is refused (%s)"), UTF8_TO_TCHAR(None.c_str())),
+             Has(None, "no packets"));
+    RGLUdpStamp::Fail(Rt, C3);
+    // Capture 4: a range that wraps around 2^32 is written as taken.
+    RGLUdpStamp::FCapture C4 = RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 32);
+    TestEqual(TEXT("capture 4 takes 4294967280.."), static_cast<int64>(C4.SeqFirst), static_cast<int64>(4294967280u));
+    TestTrue(TEXT("capture 4: named"), RGLUdpStamp::AttachUdpSequence(C4, 4, 4294967280u, 32).empty());
+    RGLUdpStamp::Commit(Rt, C4);
+    TestEqual(TEXT("after the wrap"),
+              static_cast<int64>(RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 1).SeqFirst), static_cast<int64>(16));
+
+    TestTrue(TEXT("finish"), Rt.Finish(&Error));
+    const std::vector<std::string> Captures = ReadLines(Dir.Path / "captures.log");
+    if (!TestEqual(TEXT("captures.log lines"), static_cast<int32>(Captures.size()), 2)) return false;
+    // The UDP sequence keys come last, after the keys in their original order.
+    TestTrue(*FString::Printf(TEXT("line 1 (%s)"), UTF8_TO_TCHAR(Captures[0].c_str())),
+             Has(Captures[0], " capture_id=1 ") && Captures[0].find(" k=") < Captures[0].find(" udp_seq_first=") &&
+                 EndsWith(Captures[0], " udp_seq_first=1 udp_seq_count=1800"));
+    TestTrue(*FString::Printf(TEXT("line 2 (%s)"), UTF8_TO_TCHAR(Captures[1].c_str())),
+             Has(Captures[1], " capture_id=4 ") && EndsWith(Captures[1], " udp_seq_first=4294967280 udp_seq_count=32"));
+    const std::vector<std::string> Final = ReadLines(Dir.Path / "final");
+    if (TestEqual(TEXT("final"), static_cast<int32>(Final.size()), 1))
+    {
+        TestTrue(TEXT("two capture_failed"), Has(Final[0], " count_capture_failed=2"));
+    }
+    return true;
+}
+
+// Settle: a capture whose UDP node finished has its packets out, so the next episode starts after its latest point
+// even when its sequence range cannot be read (no line, counted failed); a capture whose node did not finish only
+// counts as failed.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSentCaptureBoundsTheNextEpisodeTest, "CarlaRGL.StampClock.SentCaptureBoundsTheNextEpisode",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSentCaptureBoundsTheNextEpisodeTest::RunTest(const FString& Parameters)
+{
+    FTempDir Dir;
+    if (!TestFalse(TEXT("temp dir"), Dir.Path.empty())) return false;
+    carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 14);
+    std::string Error;
+    if (!TestTrue(TEXT("start"), Rt.Start(&Error))) return false;
+    const RGLUdpStamp::FSpan Span = *RGLUdpStamp::SpanFor(Timing128Dual(), kRays128);
+    const std::string Name = "udp-127.0.0.1-2321";
+
+    TestTrue(TEXT("tick 1"), Rt.OnTickAt(1, 1, 50 * kMs, kW0, kM0).has_value());
+    const RGLUdpStamp::FCapture C1 = RGLUdpStamp::Prepare(Rt, 1, Name, 50 * kMs, Span, 1800);
+    TestTrue(TEXT("capture 1: recorded"),
+             RGLUdpStamp::Settle(Rt, C1, true, RGLUdpStamp::FSequenceReport{1, C1.SeqFirst, 1800}).empty());
+    TestTrue(TEXT("tick 2"), Rt.OnTickAt(1, 2, 75 * kMs, kW0 + 25 * kMs, kM0 + 25 * kMs).has_value());
+    // Capture 2: sent, but the range could not be read (e.g. another node of the graph failed).
+    const RGLUdpStamp::FCapture C2 = RGLUdpStamp::Prepare(Rt, 1, Name, 75 * kMs, Span, 1800);
+    const std::string Why2 = RGLUdpStamp::Settle(Rt, C2, true, std::nullopt);
+    TestTrue(*FString::Printf(TEXT("capture 2: not recorded (%s)"), UTF8_TO_TCHAR(Why2.c_str())), !Why2.empty());
+    // Capture 3: its node did not finish: only counted (its points may not be out).
+    TestTrue(TEXT("tick 3"), Rt.OnTickAt(1, 3, 100 * kMs, kW0 + 50 * kMs, kM0 + 50 * kMs).has_value());
+    const RGLUdpStamp::FCapture C3 = RGLUdpStamp::Prepare(Rt, 1, Name, 100 * kMs, Span, 1800);
+    TestFalse(TEXT("capture 3: not recorded"), RGLUdpStamp::Settle(Rt, C3, false, std::nullopt).empty());
+
+    // A new episode: its lower bound s_min = s_0 - back_ns is stamped after capture 2's latest point (which was sent),
+    // not only after capture 1's (25 ms earlier).
+    TestTrue(TEXT("tick 4 (episode 2)"), Rt.OnTickAt(2, 4, 50 * kMs, kW0 + 75 * kMs, kM0 + 75 * kMs).has_value());
+    const RGLUdpStamp::FCapture C5 = RGLUdpStamp::Prepare(Rt, 2, Name, 50 * kMs, Span, 1800);
+    TestTrue(TEXT("capture in the new episode is sent"), C5.bSend);
+    const int64_t SMin = 50 * kMs - WallConfig(Dir.Path).back_ns;
+    TestTrue(*FString::Printf(TEXT("s_min of the new episode after capture 2's latest point (%lld > %lld)"),
+                              static_cast<long long>(SMin + C5.OffsetNs),
+                              static_cast<long long>(75 * kMs + C2.OffsetNs + Span.MaxDF)),
+             SMin + C5.OffsetNs > 75 * kMs + C2.OffsetNs + Span.MaxDF);
+    TestTrue(TEXT("capture 5: recorded"),
+             RGLUdpStamp::Settle(Rt, C5, true, RGLUdpStamp::FSequenceReport{C5.Record.capture_id, C5.SeqFirst, 1800})
+                 .empty());
+
+    TestTrue(TEXT("finish"), Rt.Finish(&Error));
+    const std::vector<std::string> Captures = ReadLines(Dir.Path / "captures.log");
+    TestEqual(TEXT("captures.log lines"), static_cast<int32>(Captures.size()), 2);
+    const std::vector<std::string> Final = ReadLines(Dir.Path / "final");
+    if (TestEqual(TEXT("final"), static_cast<int32>(Final.size()), 1))
+    {
+        TestTrue(TEXT("two capture_failed"), Has(Final[0], " count_capture_failed=2"));
     }
     return true;
 }
@@ -359,9 +526,9 @@ bool FCreateSessionRefusesTest::RunTest(const FString& Parameters)
     if (!TestNotNull(TEXT("game world"), World)) return false;
     FTempDir Dir;
     if (!TestFalse(TEXT("temp dir"), Dir.Path.empty())) return false;
-    // The refusals below are logged as errors: no UDP extension, no time offset API, port, second output to one
-    // destination.
-    AddExpectedErrorPlain(TEXT("refused in wall stamp mode"), EAutomationExpectedErrorFlags::Contains, 4);
+    // The refusals below are logged as errors: no UDP extension, no time offset API, no sequence range API, port,
+    // second output to one destination.
+    AddExpectedErrorPlain(TEXT("refused in wall stamp mode"), EAutomationExpectedErrorFlags::Contains, 5);
     // Sim mode with the older library keeps today's warning.
     AddExpectedErrorPlain(TEXT("RGL_EXTENSION_UDP not present"), EAutomationExpectedErrorFlags::Contains, 1);
 
@@ -421,6 +588,36 @@ bool FCreateSessionRefusesTest::RunTest(const FString& Parameters)
         Backend.SetStampClock(nullptr, 0);
     }
 
+    // A library with the time offset API but without the sequence range API: the wall start is refused for it.
+    {
+        std::string Why;
+        const std::string Stub = NoSequenceUdpStub(Dir.Path, Why);
+        if (Stub.empty())
+        {
+            AddError(FString::Printf(TEXT("no-sequence library stub unavailable: %s"), UTF8_TO_TCHAR(Why.c_str())));
+            return false;
+        }
+        carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 25);
+        std::string Fatal;
+        Rt.SetFatalHandler([&](const std::string& Why2) { Fatal = Why2; });
+        FRGLBackendImpl Backend;
+        FUdpSymbolsFrom Old(Stub.c_str());
+        if (!TestTrue(*FString::Printf(TEXT("stub opened (%s)"), UTF8_TO_TCHAR(Stub.c_str())), Old.bOk)) return false;
+        TestTrue(TEXT("no-sequence stub: time offset API"), RGLDynLoader::IsUdpTimeOffsetAvailable());
+        TestFalse(TEXT("no-sequence stub: no sequence range API"), RGLDynLoader::IsUdpSequenceRangeAvailable());
+        Backend.SetStampClock(&Rt, 1);
+        FRGLSessionHandle H = Backend.CreateSession(UdpConfig(47205), World);
+        TestTrue(*FString::Printf(TEXT("no sequence API: fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str())),
+                 Has(Fatal, "no rgl_node_points_udp_publish_get_sequence_range"));
+        if (H)
+        {
+            TestFalse(TEXT("no sequence API: no UDP node"), static_cast<FRGLSession*>(H)->bUdpActive);
+            TestFalse(TEXT("no sequence API: not in wall stamp mode"), static_cast<FRGLSession*>(H)->bUdpWallStamp);
+            Backend.DestroySession(H);
+        }
+        Backend.SetStampClock(nullptr, 0);
+    }
+
     // Sim mode (no StampClock): an older library keeps today's behaviour (a warning, no fatal).
     {
         FRGLBackendImpl Backend;
@@ -430,8 +627,9 @@ bool FCreateSessionRefusesTest::RunTest(const FString& Parameters)
         if (H) Backend.DestroySession(H);
     }
 
-    // The library as loaded must have the UDP extension with the offset API for the rest.
+    // The library as loaded must have the UDP extension with the offset and sequence range APIs for the rest.
     if (!TestTrue(TEXT("library has the UDP time offset API"), RGLDynLoader::IsUdpTimeOffsetAvailable())) return false;
+    if (!TestTrue(TEXT("library has the UDP sequence range API"), RGLDynLoader::IsUdpSequenceRangeAvailable())) return false;
 
     // A port outside 1..65535 (the sender would use its low 16 bits: 67857 -> 2321).
     {
@@ -485,6 +683,7 @@ bool FTwoSensorsShareTheFrameTest::RunTest(const FString& Parameters)
     UWorld* World = RGLSceneTestUtil::GetGameWorld();
     if (!TestNotNull(TEXT("game world"), World)) return false;
     if (!TestTrue(TEXT("library has the UDP time offset API"), RGLDynLoader::IsUdpTimeOffsetAvailable())) return false;
+    if (!TestTrue(TEXT("library has the UDP sequence range API"), RGLDynLoader::IsUdpSequenceRangeAvailable())) return false;
     // The single variant's two sessions fall back from dual to single (no beam divergence).
     AddExpectedErrorPlain(TEXT("Falling back to single return"), EAutomationExpectedErrorFlags::Contains, 2);
 
@@ -606,8 +805,99 @@ bool FTwoSensorsShareTheFrameTest::RunTest(const FString& Parameters)
             }
         }
         TestTrue(*(V + TEXT(": sensor 1, capture 1 recorded")), bFound);
+
+        // Every line names the UDP sequence numbers of its packets: one per packet the graph sends, and the second
+        // capture of a sensor continues the first one's range.
+        const int64_t Packets = bDual ? kFirings : (static_cast<int64_t>(kFirings) * 128 + 255) / 256;
+        for (const int32 Port : {P1, bDual ? 47212 : 47222})
+        {
+            const std::string Lidar = " lidar=udp-127.0.0.1-" + std::to_string(Port) + " ";
+            int64_t First[3] = {-1, -1, -1}, Count[3] = {-1, -1, -1};
+            for (const std::string& Line : Captures)
+            {
+                if (!Has(Line, Lidar)) continue;
+                const int Id = Has(Line, " capture_id=1 ") ? 1 : Has(Line, " capture_id=2 ") ? 2 : 0;
+                const size_t F = Line.find(" udp_seq_first=");
+                const size_t N = Line.find(" udp_seq_count=");
+                if (Id == 0 || F == std::string::npos || N == std::string::npos) continue;
+                First[Id] = std::stoll(Line.substr(F + 15));
+                Count[Id] = std::stoll(Line.substr(N + 15));
+                TestTrue(*(V + TEXT(": udp_seq keys last (") + UTF8_TO_TCHAR(Line.c_str()) + TEXT(")")),
+                         F < N && Line.find(' ', N + 1) == std::string::npos);
+            }
+            const FString P = V + FString::Printf(TEXT(" port %d"), Port);
+            TestEqual(*(P + TEXT(": capture 1 packets")), static_cast<int64>(Count[1]), static_cast<int64>(Packets));
+            TestEqual(*(P + TEXT(": capture 2 packets")), static_cast<int64>(Count[2]), static_cast<int64>(Packets));
+            TestTrue(*(P + TEXT(": capture 1 has a first sequence")), First[1] >= 0);
+            TestEqual(*(P + TEXT(": capture 2 continues capture 1")), static_cast<int64>(First[2]),
+                      static_cast<int64>((First[1] + Count[1]) % (int64_t{1} << 32)));
+        }
         TestTrue(*(V + FString::Printf(TEXT(": no fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str()))), Fatal.empty());
     }
+    return true;
+}
+
+// A sensor destroyed and spawned again to the same destination within a run (a new UDP node) continues the UDP
+// numbering of that destination: the four captures.log lines of the destination name consecutive ranges.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRespawnContinuesTheSequenceTest, "CarlaRGL.StampClock.RespawnContinuesTheSequence",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FRespawnContinuesTheSequenceTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RGLSceneTestUtil::GetGameWorld();
+    if (!TestNotNull(TEXT("game world"), World)) return false;
+    if (!TestTrue(TEXT("library has the UDP sequence range API"), RGLDynLoader::IsUdpSequenceRangeAvailable())) return false;
+    FTempDir Dir;
+    if (!TestFalse(TEXT("temp dir"), Dir.Path.empty())) return false;
+    carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 33);
+    std::string Fatal;
+    Rt.SetFatalHandler([&](const std::string& Why) { Fatal = Why; });
+    std::string Error;
+    if (!TestTrue(TEXT("start"), Rt.Start(&Error))) return false;
+    TestTrue(TEXT("tick 1"), Rt.OnTickAt(1, 10, 50 * kMs, kW0, kM0).has_value());
+    TestTrue(TEXT("tick 2"), Rt.OnTickAt(1, 11, 75 * kMs, kW0 + 25 * kMs, kM0 + 25 * kMs).has_value());
+    constexpr int32 Port = 47231;
+    {
+        FRGLBackendImpl Backend;   // destroyed before Rt
+        Backend.SetStampClock(&Rt, 1);
+        FRGLSceneManager& SM = FRGLSceneManager::GetInstance(World);
+        const FTransform Tf(FRotator::ZeroRotator, FVector(-100000.f, -380000.f, RGLSceneTestUtil::kZ));
+        for (int Spawn = 0; Spawn < 2; ++Spawn)
+        {
+            FRGLSessionHandle H = Backend.CreateSession(UdpConfig(Port), World);
+            if (!TestTrue(*FString::Printf(TEXT("spawn %d: wall UDP session"), Spawn), H && Fatal.empty())) return false;
+            float Angle = 0.f;
+            for (int Frame = 0; Frame < 2; ++Frame)
+            {
+                SM.AllowUpdateThisFrame_ForTest();
+                Backend.SetSimulationTime(0.0625 + 0.0025 * (2 * Spawn + Frame));
+                Backend.Tick(H, Tf, 0.1f, Angle, false, false);
+            }
+            Backend.DestroySession(H);   // settles its last capture; the destination is free again
+        }
+        Backend.SetStampClock(nullptr, 0);
+    }
+    const std::vector<std::string> Captures = ReadLines(Dir.Path / "captures.log");
+    if (!TestEqual(TEXT("captures.log lines"), static_cast<int32>(Captures.size()), 4)) return false;
+    int64_t Next = 1;
+    for (size_t i = 0; i < Captures.size(); ++i)
+    {
+        const std::string& Line = Captures[i];
+        const size_t F = Line.find(" udp_seq_first=");
+        const size_t N = Line.find(" udp_seq_count=");
+        if (!TestTrue(*FString::Printf(TEXT("line %d has the keys"), static_cast<int32>(i)),
+                      F != std::string::npos && N != std::string::npos))
+            return false;
+        const int64_t First = std::stoll(Line.substr(F + 15));
+        const int64_t Count = std::stoll(Line.substr(N + 15));
+        TestTrue(*FString::Printf(TEXT("line %d: capture_id %d"), static_cast<int32>(i), static_cast<int32>(i + 1)),
+                 Has(Line, " capture_id=" + std::to_string(i + 1) + " "));
+        TestEqual(*FString::Printf(TEXT("line %d continues the destination's numbering"), static_cast<int32>(i)),
+                  static_cast<int64>(First), static_cast<int64>(Next));
+        TestEqual(*FString::Printf(TEXT("line %d packets"), static_cast<int32>(i)), static_cast<int64>(Count),
+                  static_cast<int64>(kFirings));
+        Next = First + Count;
+    }
+    TestTrue(*FString::Printf(TEXT("no fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str())), Fatal.empty());
     return true;
 }
 }  // namespace RGLStampClockTests

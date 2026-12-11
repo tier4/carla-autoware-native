@@ -80,6 +80,24 @@ rgl_status_t rgl_node_points_udp_publish_set_time_offset(
     uint64_t capture_id,
     int64_t offset_ns);
 
+// Optional (newer UDP extensions only): waits for a running graph, then reports
+// the capture_id, the UDP sequence number of the first packet and the number of
+// packets sent by the node's last execution (packet_count 0 when it did not
+// send them all). Looked up like the time offset; absent -> RGL_INVALID_STATE
+// (see RGLDynLoader::IsUdpSequenceRangeAvailable).
+// Optional (newer UDP extensions only, with get_sequence_range): sets the UDP
+// sequence number of the first packet of the next execution; later ones
+// continue from it. Absent -> RGL_INVALID_STATE.
+rgl_status_t rgl_node_points_udp_publish_set_next_sequence(
+    rgl_node_t node,
+    uint32_t next_sequence);
+
+rgl_status_t rgl_node_points_udp_publish_get_sequence_range(
+    rgl_node_t node,
+    uint64_t* out_capture_id,
+    uint32_t* out_first_sequence,
+    uint32_t* out_packet_count);
+
 #ifdef __cplusplus
 }
 #endif

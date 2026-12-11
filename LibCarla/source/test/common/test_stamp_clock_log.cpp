@@ -99,7 +99,7 @@ TEST_F(StampClockLogTest, WritesKeyValueLines) {
   ASSERT_TRUE(log.Open(dir, 77)) << log.error();
   log.WriteEvent({StampEventType::TickNonAdvance, 1, 111, 2, 1000, 200, -5});
   log.WriteTick(9, 2, 111, 222, 200, 1000, MakeInterval());
-  log.WriteCapture({2, "lidar_front", 4, 1000, 1, 2, 3, 4, 5});
+  log.WriteCapture({2, "lidar_front", 4, 1000, 1, 2, 3, 4, 5, 4294967295u, 7});
   FinalRecord f{};
   f.run_id = 77;
   f.last_event_seq = 1;
@@ -152,6 +152,11 @@ TEST_F(StampClockLogTest, WritesKeyValueLines) {
   EXPECT_EQ(cp[0]["r_hi_ns"], "3");
   EXPECT_EQ(cp[0]["o_c_ns"], "4");
   EXPECT_EQ(cp[0]["k"], "5");
+  EXPECT_EQ(cp[0]["udp_seq_first"], "4294967295");
+  EXPECT_EQ(cp[0]["udp_seq_count"], "7");
+  // The UDP sequence keys come last, after the keys in their original order.
+  const std::string raw = ReadAll(dir + "/captures.log");
+  EXPECT_NE(raw.find(" o_c_ns=4 k=5 udp_seq_first=4294967295 udp_seq_count=7\n"), std::string::npos) << raw;
 
   auto fn = ReadLines(dir + "/final");
   ASSERT_EQ(fn.size(), 1u);
@@ -236,6 +241,7 @@ TEST_F(StampClockLogTest, FinalCountsMatchWrites) {
       CaptureRecord c;
       c.lidar = l.first;
       c.capture_id = ++id;
+      c.udp_seq_count = 1;
       log.WriteCapture(c);
     }
   for (int i = 0; i < 6; ++i) log.WriteTick(i + 1, 0, 0, 0, 0, 0, MakeInterval());
@@ -345,6 +351,7 @@ TEST_F(StampClockLogTest, TicksAndCapturesAreVisibleBeforeFinal) {
   EXPECT_EQ(ReadLines(dir + "/ticks.log").size(), 1u);
   CaptureRecord c;
   c.lidar = "front";
+  c.udp_seq_count = 1;
   log.WriteCapture(c);
   EXPECT_EQ(ReadLines(dir + "/captures.log").size(), 1u);
   EXPECT_FALSE(fs::exists(dir + "/final"));
@@ -366,6 +373,7 @@ TEST_F(StampClockLogTest, InvalidLidarNameIsAnError) {
       ASSERT_TRUE(log.Open(dir, 1));
       CaptureRecord c;
       c.lidar = bad;
+      c.udp_seq_count = 1;
       log.WriteCapture(c);
       EXPECT_FALSE(log.ok()) << "[" << bad << "]";
       EXPECT_NE(log.error().find("lidar"), std::string::npos);
@@ -373,6 +381,20 @@ TEST_F(StampClockLogTest, InvalidLidarNameIsAnError) {
     }
     RemoveLogs(dir);
   }
+}
+
+TEST_F(StampClockLogTest, CaptureWithoutPacketsIsAnError) {
+  StampClockLog log;
+  ASSERT_TRUE(log.Open(dir, 1));
+  CaptureRecord c;
+  c.lidar = "front";
+  c.capture_id = 1;
+  c.udp_seq_first = 5;
+  c.udp_seq_count = 0;  // a capture line names the packets it sent: at least one
+  log.WriteCapture(c);
+  EXPECT_FALSE(log.ok());
+  EXPECT_NE(log.error().find("udp_seq_count"), std::string::npos) << log.error();
+  EXPECT_TRUE(ReadLines(dir + "/captures.log").empty());
 }
 
 TEST_F(StampClockLogTest, InvalidFinalKeysAreAnErrorAndWriteNoFinal) {

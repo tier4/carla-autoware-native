@@ -9,8 +9,14 @@
 // derived from it are unchanged. The offset reaches the UDP node through
 // rgl_node_points_udp_publish_set_time_offset, after rgl_scene_set_time and
 // before the graph run. The graph runs asynchronously: a capture is recorded
-// (captures.log) only once its UDP node finished without error; a capture
-// that failed after taking its capture_id leaves a gap and is counted.
+// (captures.log) only once its UDP node finished without error, with the UDP
+// sequence numbers of the packets it sent (rgl_node_points_udp_publish_get_
+// sequence_range), so that a receiver can tell which capture a packet came
+// from; a capture that failed after taking its capture_id, or whose packets
+// cannot be named, leaves a gap and is counted. The UDP sequence numbers of a
+// destination are the run's (StampClockRuntime::TakeUdpSequence): each
+// capture sets its first number on the node, so that a node rebuilt or a
+// sensor spawned again to the same destination continues the numbering.
 //
 // Plain C++ on top of LibCarla (no engine, no RGL calls), so that the logic is
 // testable on its own. Include it between disable-ue4-macros and
@@ -80,13 +86,21 @@ inline std::optional<FPacketTiming> FindTiming(const std::string& Model, bool bD
     return std::nullopt;
 }
 
-/// The span of a capture of `Rays` rays: the packet count is the UDP node's
-/// (ceil(Rays * Returns / PointsPerPacket)). nullopt without rays.
+/// The packet count of a capture of `Rays` rays: the UDP node's
+/// (ceil(Rays * Returns / PointsPerPacket)). 0 without rays.
+inline int64_t PacketsFor(const FPacketTiming& T, int64_t Rays)
+{
+    if (Rays <= 0 || T.PointsPerPacket <= 0) return 0;
+    const int64_t Points = Rays * T.Returns;
+    return (Points + T.PointsPerPacket - 1) / T.PointsPerPacket;
+}
+
+/// The span of a capture of `Rays` rays (PacketsFor packets). nullopt without
+/// rays.
 inline std::optional<FSpan> SpanFor(const FPacketTiming& T, int64_t Rays)
 {
-    if (Rays <= 0 || T.PointsPerPacket <= 0) return std::nullopt;
-    const int64_t Points = Rays * T.Returns;
-    const int64_t Packets = (Points + T.PointsPerPacket - 1) / T.PointsPerPacket;
+    const int64_t Packets = PacketsFor(T, Rays);
+    if (Packets <= 0) return std::nullopt;
     const int64_t MaxD = T.FirstD + (Packets - 1) * T.Step;
     FSpan S;
     S.MinD = T.FirstD;
@@ -100,6 +114,7 @@ struct FWallUdpRequest
 {
     bool bExtensionAvailable = false;   ///< the library has the UDP extension
     bool bOffsetApiAvailable = false;   ///< ... and rgl_node_points_udp_publish_set_time_offset
+    bool bSequenceApiAvailable = false; ///< ... and rgl_node_points_udp_publish_get_sequence_range / _set_next_sequence
     std::string Model;                  ///< rgl_lidar_model_name
     std::string ReturnModeLower;        ///< as configured ("" = first); for the messages and the model's whitelist
     bool bDualEffective = false;        ///< the mode the raytrace node runs with is dual (a dual mode without beam
@@ -120,6 +135,10 @@ inline std::string CheckWallSupport(const FWallUdpRequest& Q)
     if (!Q.bOffsetApiAvailable)
         return "the RGL UDP extension has no rgl_node_points_udp_publish_set_time_offset (an older library); "
                "UDP packets cannot follow -ros2-stamp-clock=wall";
+    if (!Q.bSequenceApiAvailable)
+        return "the RGL UDP extension has no rgl_node_points_udp_publish_get_sequence_range / "
+               "rgl_node_points_udp_publish_set_next_sequence (an older library); "
+               "captures cannot name their UDP packets in -ros2-stamp-clock=wall";
     if (Q.Model.empty())
         return "UDP output without rgl_lidar_model_name in -ros2-stamp-clock=wall";
     const std::string Mode = Q.ReturnModeLower.empty() ? std::string("first") : Q.ReturnModeLower;
@@ -161,6 +180,8 @@ struct FCapture
 {
     bool bSend = false;     ///< false: drop the capture (before the episode lower bound)
     int64_t OffsetNs = 0;   ///< o_c
+    uint32_t SeqFirst = 0;  ///< UDP sequence number of the first packet (set on the node before the run)
+    uint32_t SeqCount = 0;  ///< packets the capture sends (PacketsFor)
     carla::ros2::CaptureRecord Record;
 };
 
@@ -169,9 +190,10 @@ struct FCapture
 /// scene time of the frame was set and before the graph runs. bSend is false
 /// when any packet or point would lie before the lower bound of a new episode
 /// (episode_drop is recorded; no capture_id is taken); nothing may be sent
-/// then. Otherwise the capture takes its capture_id from the run.
+/// then. Otherwise the capture takes its capture_id from the run, and the
+/// next `Packets` UDP sequence numbers of its destination (SeqFirst, SeqCount).
 inline FCapture Prepare(carla::ros2::StampClockRuntime& Rt, uint32_t Episode, const std::string& Lidar,
-                        int64_t TBaseNs, const FSpan& Span)
+                        int64_t TBaseNs, const FSpan& Span, uint32_t Packets)
 {
     using carla::ros2::stamp_clock_detail::Sat;
     FCapture C;
@@ -186,6 +208,8 @@ inline FCapture Prepare(carla::ros2::StampClockRuntime& Rt, uint32_t Episode, co
     if (!bAdmitted) return C;
     C.bSend = true;
     C.OffsetNs = Sat(static_cast<__int128>(L.stamp_ns) - TBaseNs);
+    C.SeqFirst = Rt.TakeUdpSequence(Lidar, Packets);
+    C.SeqCount = Packets;
     carla::ros2::CaptureRecord& R = C.Record;
     R.episode = Episode;
     R.lidar = Lidar;
@@ -199,23 +223,88 @@ inline FCapture Prepare(carla::ros2::StampClockRuntime& Rt, uint32_t Episode, co
     return C;
 }
 
-/// Once the capture's UDP node finished without error: records its latest
-/// point time as sent (a later episode starts strictly after it) and writes
-/// the captures.log line.
-inline void Commit(carla::ros2::StampClockRuntime& Rt, const FCapture& C)
+/// Names the packets of a settled capture in its record: the UDP sequence
+/// range reported for the node's last execution (ReportedCaptureId, First,
+/// Count). "" when it belongs to this capture, names at least one packet and
+/// is the range the capture took (SeqFirst, SeqCount); otherwise why not (the
+/// capture must then Fail: no line without its packets).
+inline std::string AttachUdpSequence(FCapture& C, uint64_t ReportedCaptureId, uint32_t First, uint32_t Count)
+{
+    if (ReportedCaptureId != C.Record.capture_id)
+        return "the UDP node reported capture " + std::to_string(ReportedCaptureId) + ", not " +
+               std::to_string(C.Record.capture_id);
+    if (Count == 0)
+        return "the UDP node reported no packets sent for capture " + std::to_string(C.Record.capture_id);
+    if (First != C.SeqFirst || Count != C.SeqCount)
+        return "the UDP node reported sequence numbers " + std::to_string(First) + " +" + std::to_string(Count) +
+               " for capture " + std::to_string(C.Record.capture_id) + ", which took " + std::to_string(C.SeqFirst) +
+               " +" + std::to_string(C.SeqCount);
+    C.Record.udp_seq_first = First;
+    C.Record.udp_seq_count = Count;
+    return std::string();
+}
+
+/// Once the capture's UDP node finished without error (its packets are
+/// sent): records its latest point time as sent, so that a later episode
+/// starts strictly after it, whether or not the capture gets a line.
+inline void MarkSent(carla::ros2::StampClockRuntime& Rt, const FCapture& C)
 {
     using carla::ros2::stamp_clock_detail::Sat;
     if (!C.bSend) return;
     Rt.NotePublished(Sat(static_cast<__int128>(C.Record.r_hi_ns) + C.OffsetNs));
+}
+
+/// MarkSent, then the captures.log line (the record must name its packets:
+/// AttachUdpSequence).
+inline void Commit(carla::ros2::StampClockRuntime& Rt, const FCapture& C)
+{
+    if (!C.bSend) return;
+    MarkSent(Rt, C);
     Rt.WriteCapture(C.Record);
 }
 
-/// The capture took its capture_id but was not (or not surely) sent: no
-/// captures.log line (a gap in the ids), counted as capture_failed.
+/// The capture took its capture_id but has no line: not (or not surely)
+/// sent, or its packets cannot be named. A gap in the ids, counted as
+/// capture_failed.
 inline void Fail(carla::ros2::StampClockRuntime& Rt, const FCapture& C)
 {
     if (!C.bSend) return;
     Rt.CountCaptureFailed();
+}
+
+/// What the UDP node reported for its last execution
+/// (rgl_node_points_udp_publish_get_sequence_range).
+struct FSequenceReport
+{
+    uint64_t CaptureId = 0;
+    uint32_t First = 0;
+    uint32_t Count = 0;
+};
+
+/// Settles a capture whose graph run was started. bSent: its UDP node
+/// finished without error (every packet sent). Report: the node's sequence
+/// range, nullopt if it could not be read. A sent capture is marked sent
+/// first (MarkSent), then recorded if the report names its packets; any
+/// other outcome is a Fail. "" when recorded, otherwise why not.
+inline std::string Settle(carla::ros2::StampClockRuntime& Rt, FCapture C, bool bSent,
+                          const std::optional<FSequenceReport>& Report)
+{
+    if (!C.bSend) return std::string();
+    if (!bSent)
+    {
+        Fail(Rt, C);
+        return "the UDP node did not finish";
+    }
+    MarkSent(Rt, C);
+    const std::string Why = Report ? AttachUdpSequence(C, Report->CaptureId, Report->First, Report->Count)
+                                   : std::string("the sequence range could not be read");
+    if (!Why.empty())
+    {
+        Fail(Rt, C);
+        return Why;
+    }
+    Rt.WriteCapture(C.Record);
+    return std::string();
 }
 
 }  // namespace RGLUdpStamp

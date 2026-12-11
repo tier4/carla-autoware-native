@@ -41,6 +41,10 @@ struct CaptureRecord {
   uint64_t frame = 0;
   int64_t t_base_ns = 0, r_lo_ns = 0, r_hi_ns = 0, o_c_ns = 0;
   uint64_t k = 0;
+  // UDP sequence numbers of the packets the capture sent: [udp_seq_first,
+  // udp_seq_first + udp_seq_count) modulo 2^32. udp_seq_count >= 1.
+  uint32_t udp_seq_first = 0;
+  uint64_t udp_seq_count = 0;
 };
 
 struct FinalRecord {
@@ -152,10 +156,19 @@ public:
       Fail("invalid lidar name (allowed: [A-Za-z0-9_.-], non-empty): " + c.lidar);
       return;
     }
+    // A capture line names the packets it sent; a capture that sent none
+    // (or is not known to have sent them) has no line.
+    if (c.udp_seq_count == 0 || c.udp_seq_count > (uint64_t{1} << 32)) {
+      Fail("invalid udp_seq_count " + std::to_string(c.udp_seq_count) + " of capture " +
+           std::to_string(c.capture_id) + " of " + c.lidar + " (allowed: 1..2^32)");
+      return;
+    }
     Print(_captures, "run_id=%llu episode=%u lidar=%s capture_id=%llu frame=%llu "
-                     "t_base_ns=%lld r_lo_ns=%lld r_hi_ns=%lld o_c_ns=%lld k=%llu\n",
+                     "t_base_ns=%lld r_lo_ns=%lld r_hi_ns=%lld o_c_ns=%lld k=%llu "
+                     "udp_seq_first=%u udp_seq_count=%llu\n",
           U(_run_id), c.episode, c.lidar.c_str(), U(c.capture_id), U(c.frame),
-          S(c.t_base_ns), S(c.r_lo_ns), S(c.r_hi_ns), S(c.o_c_ns), U(c.k));
+          S(c.t_base_ns), S(c.r_lo_ns), S(c.r_hi_ns), S(c.o_c_ns), U(c.k),
+          static_cast<unsigned>(c.udp_seq_first), U(c.udp_seq_count));
     Flush(_captures);
   }
 

@@ -346,6 +346,7 @@ bool FRGLBackendImpl::RefuseWallUdp(const FLidarDescription& Desc)
     int32_t UdpAvailable = 0;
     Q.bExtensionAvailable = rgl_get_extension_info(RGL_EXTENSION_UDP, &UdpAvailable) == RGL_SUCCESS && UdpAvailable;
     Q.bOffsetApiAvailable = RGLDynLoader::IsUdpTimeOffsetAvailable();
+    Q.bSequenceApiAvailable = RGLDynLoader::IsUdpSequenceRangeAvailable();
     Q.Model = std::string(TCHAR_TO_UTF8(*Desc.RglLidarModelName));
     Q.ReturnModeLower = std::string(TCHAR_TO_UTF8(*Desc.ReturnMode.ToLower()));
     Q.bDualEffective = RglIsDualReturn(RglEffectiveReturnMode(Desc));
@@ -398,7 +399,7 @@ void FRGLBackendImpl::SettleUdpCapture(FRGLSession* Session)
         return;
     }
     Session->bUdpPending = false;
-    const RGLUdpStamp::FCapture Capture = Session->UdpPending;
+    RGLUdpStamp::FCapture Capture = Session->UdpPending;
     if (!StampClock)
     {
         return;   // the run's records are closed
@@ -410,18 +411,45 @@ void FRGLBackendImpl::SettleUdpCapture(FRGLSession* Session)
     const rgl_status_t Status = Session->UdpPublishNode
         ? rgl_graph_get_result_size(Session->UdpPublishNode, RGL_FIELD_DISTANCE_F32, &Count, nullptr)
         : RGL_INVALID_STATE;
-    if (Status == RGL_SUCCESS)
+    // Once the UDP node finished, its packets are out: RGLUdpStamp::Settle marks the capture sent (the next episode
+    // starts after its latest point) before it tries to name the packets. The sequence range query waits for the
+    // rest of this session's graph, which the next frame's calls would wait for anyway; an error of another node of
+    // the graph surfaces there, and the capture then gets no line (counted failed) but stays marked sent.
+    std::string RglError;
+    auto LastError = [&RglError]() {
+        const char* Err = nullptr;
+        rgl_get_last_error_string(&Err);
+        RglError = Err ? Err : "unknown";
+    };
+    std::optional<RGLUdpStamp::FSequenceReport> Report;
+    const bool bSent = Status == RGL_SUCCESS;
+    if (bSent)
     {
-        RGLUdpStamp::Commit(*StampClock, Capture);
+        RGLUdpStamp::FSequenceReport R;
+        if (rgl_node_points_udp_publish_get_sequence_range(Session->UdpPublishNode, &R.CaptureId, &R.First, &R.Count) ==
+            RGL_SUCCESS)
+        {
+            Report = R;
+        }
+        else
+        {
+            LastError();
+        }
+    }
+    else
+    {
+        LastError();
+    }
+    const std::string Why = RGLUdpStamp::Settle(*StampClock, Capture, bSent, Report);
+    if (Why.empty())
+    {
         TraceUdp("commit", static_cast<int64_t>(Capture.Record.capture_id), 0);
         return;
     }
-    const char* Err = nullptr;
-    rgl_get_last_error_string(&Err);
-    UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: UDP capture %llu of %s failed: %s"),
+    UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: UDP capture %llu of %s failed: %s%s%s"),
         static_cast<unsigned long long>(Capture.Record.capture_id),
-        *FString(UTF8_TO_TCHAR(Capture.Record.lidar.c_str())), Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown"));
-    RGLUdpStamp::Fail(*StampClock, Capture);
+        *FString(UTF8_TO_TCHAR(Capture.Record.lidar.c_str())), *FString(UTF8_TO_TCHAR(Why.c_str())),
+        RglError.empty() ? TEXT("") : TEXT(": "), *FString(UTF8_TO_TCHAR(RglError.c_str())));
     TraceUdp("fail", static_cast<int64_t>(Capture.Record.capture_id), 0);
 }
 
@@ -1418,16 +1446,17 @@ FRGLTickResult FRGLBackendImpl::Tick(
         const bool bSceneTime = World &&
             FRGLSceneManager::GetInstance(World).GetSceneTimeNs(SceneTimeNs, SceneTimeFrame) &&
             SceneTimeFrame == GFrameCounter;
-        // The span from the rays this graph actually casts (the packet count of the UDP node).
+        // The span and the packet count from the rays this graph actually casts (those of the UDP node).
         const std::optional<RGLUdpStamp::FSpan> Span =
             RGLUdpStamp::SpanFor(Session->UdpTiming, static_cast<int64_t>(Session->CachedTotalRays));
-        if (!StampClock || !bSceneTime || !Span)
+        const int64_t Packets = RGLUdpStamp::PacketsFor(Session->UdpTiming, static_cast<int64_t>(Session->CachedTotalRays));
+        if (!StampClock || !bSceneTime || !Span || Packets <= 0 || Packets > int64_t{0x7fffffff})
         {
             return Result;   // no base time of this frame: send nothing rather than unmapped packets
         }
         TraceUdp("scene_time", static_cast<int64_t>(SceneTimeNs), static_cast<int64_t>(SceneTimeFrame));
         UdpCapture = RGLUdpStamp::Prepare(*StampClock, StampClockEpisode, Session->UdpStampLidar,
-                                          static_cast<int64_t>(SceneTimeNs), *Span);
+                                          static_cast<int64_t>(SceneTimeNs), *Span, static_cast<uint32_t>(Packets));
         if (!UdpCapture.bSend)
         {
             return Result;   // before the lower bound of a new episode (episode_drop): the capture is not sent
@@ -1441,6 +1470,19 @@ FRGLTickResult FRGLBackendImpl::Tick(
             RGLUdpStamp::Fail(*StampClock, UdpCapture);
             StampClock->RaiseFatal(std::string("rgl_node_points_udp_publish_set_time_offset failed (status ") +
                                    std::to_string(static_cast<int>(OffsetStatus)) + "): " + (Err ? Err : "unknown"));
+            return Result;
+        }
+        // The capture's UDP sequence numbers are the run's for this destination: set on the node every capture, so
+        // that a revalidated node or a sensor spawned again to the same destination continues the numbering.
+        const rgl_status_t SeqStatus =
+            rgl_node_points_udp_publish_set_next_sequence(Session->UdpPublishNode, UdpCapture.SeqFirst);
+        if (SeqStatus != RGL_SUCCESS)
+        {
+            const char* Err = nullptr;
+            rgl_get_last_error_string(&Err);
+            RGLUdpStamp::Fail(*StampClock, UdpCapture);
+            StampClock->RaiseFatal(std::string("rgl_node_points_udp_publish_set_next_sequence failed (status ") +
+                                   std::to_string(static_cast<int>(SeqStatus)) + "): " + (Err ? Err : "unknown"));
             return Result;
         }
         TraceUdp("offset", static_cast<int64_t>(UdpCapture.Record.k), UdpCapture.OffsetNs);

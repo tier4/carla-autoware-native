@@ -152,6 +152,19 @@ public:
     return ++_capture_ids[lidar];
   }
 
+  /// The UDP sequence number of the first packet of the next capture of
+  /// `lidar` (a destination) in this run, which takes the next `packets`
+  /// numbers: 1, then continuing, modulo 2^32. One numbering per destination
+  /// for the whole run, whatever node sends there; numbers taken by a capture
+  /// that then fails are not given again.
+  uint32_t TakeUdpSequence(const std::string &lidar, uint32_t packets) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto it = _udp_sequences.try_emplace(lidar, 1u).first;
+    const uint32_t first = it->second;
+    it->second = static_cast<uint32_t>(first + packets);
+    return first;
+  }
+
   /// Counts a capture whose output failed after it took its capture_id.
   void CountCaptureFailed() {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -584,6 +597,7 @@ private:
   FatalHandler _fatal_handler;
   FinishHook _finish_hook;
   std::map<std::string, uint64_t> _capture_ids;
+  std::map<std::string, uint32_t> _udp_sequences;
   // Lock order: _delivery_mutex, then _mutex. The consumers are called
   // with _delivery_mutex held and _mutex free.
   mutable std::mutex _delivery_mutex;
