@@ -224,6 +224,24 @@ TEST(StampClock, MonotonicGuardClampsAndCounts) {
   const auto ev = r.clock.DrainEvents();
   ASSERT_EQ(ev.size(), 1u);
   EXPECT_EQ(ev[0].type, StampEventType::NonMono);
+  EXPECT_EQ(ev[0].value_ns, -10);
+  // The event names the guard that corrected the stamp.
+  EXPECT_EQ(ev[0].guard, StampGuard::Publisher);
+  EXPECT_EQ(ev[0].publisher_id, 1u);
+}
+
+TEST(StampClock, FrameNonMonoIsAnEventOfTheFrameGuard) {
+  Rig r;
+  r.First();
+  r.clock.DrainEvents();
+  r.clock.ReportFrameNonMono(-7);
+  const auto ev = r.clock.DrainEvents();
+  ASSERT_EQ(ev.size(), 1u);
+  EXPECT_EQ(ev[0].type, StampEventType::NonMono);
+  EXPECT_EQ(ev[0].value_ns, -7);
+  EXPECT_EQ(ev[0].guard, StampGuard::Frame);
+  EXPECT_EQ(ev[0].s_ns, r.s);  // in the context of the latest tick
+  EXPECT_EQ(ev[0].episode, r.episode);
 }
 
 TEST(StampClock, EpisodeChangeNeverGoesBack) {

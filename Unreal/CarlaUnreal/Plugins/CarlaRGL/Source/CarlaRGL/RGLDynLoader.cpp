@@ -7,6 +7,9 @@
 
 #include <dlfcn.h>
 #include <cstdio>
+#include <functional>
+#include <utility>
+#include <vector>
 
 // Include RGL headers for type definitions (rgl_status_t, rgl_node_t, rgl_mesh_t, etc.)
 #include <rgl/api/core.h>
@@ -152,6 +155,33 @@ typedef rgl_status_t (*fn_rgl_node_points_udp_publish_t)(
     const char*, const char*, int32_t);
 static fn_rgl_node_points_udp_publish_t fn_rgl_node_points_udp_publish = nullptr;
 
+// 29b. rgl_node_points_udp_publish_set_time_offset (optional, newer UDP extensions)
+typedef rgl_status_t (*fn_rgl_node_points_udp_publish_set_time_offset_t)(rgl_node_t, uint64_t, int64_t);
+static fn_rgl_node_points_udp_publish_set_time_offset_t fn_rgl_node_points_udp_publish_set_time_offset = nullptr;
+
+// ---------------------------------------------------------------------------
+// Hooks before the calls that synchronize every RGL graph (see RGLDynLoader.h)
+// ---------------------------------------------------------------------------
+static std::vector<std::pair<const void*, std::function<void()>>> GBeforeSyncAll;
+static bool GInBeforeSyncAll = false;
+static std::function<void(uint64_t)> GSceneTimeTraceForTest;
+
+// Runs the hooks once per call (not re-entered: a hook's own RGL calls do not run them again).
+static void RunBeforeSyncAll()
+{
+    if (GInBeforeSyncAll || GBeforeSyncAll.empty())
+    {
+        return;
+    }
+    GInBeforeSyncAll = true;
+    const auto Hooks = GBeforeSyncAll;   // a hook may add or remove hooks
+    for (const auto& H : Hooks)
+    {
+        H.second();
+    }
+    GInBeforeSyncAll = false;
+}
+
 // 30. rgl_get_extension_info (always available)
 typedef rgl_status_t (*fn_rgl_get_extension_info_t)(rgl_extension_t, int32_t*);
 static fn_rgl_get_extension_info_t fn_rgl_get_extension_info = nullptr;
@@ -189,6 +219,7 @@ rgl_status_t rgl_mesh_create(rgl_mesh_t* out_mesh, const rgl_vec3f* vertices, in
                              const rgl_vec3i* indices, int32_t index_count)
 {
     if (!fn_rgl_mesh_create) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_mesh_create(out_mesh, vertices, vertex_count, indices, index_count);
 }
 
@@ -196,6 +227,7 @@ rgl_status_t rgl_mesh_create(rgl_mesh_t* out_mesh, const rgl_vec3f* vertices, in
 rgl_status_t rgl_mesh_destroy(rgl_mesh_t mesh)
 {
     if (!fn_rgl_mesh_destroy) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_mesh_destroy(mesh);
 }
 
@@ -203,6 +235,7 @@ rgl_status_t rgl_mesh_destroy(rgl_mesh_t mesh)
 rgl_status_t rgl_entity_create(rgl_entity_t* out_entity, rgl_scene_t scene, rgl_mesh_t mesh)
 {
     if (!fn_rgl_entity_create) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_entity_create(out_entity, scene, mesh);
 }
 
@@ -210,6 +243,7 @@ rgl_status_t rgl_entity_create(rgl_entity_t* out_entity, rgl_scene_t scene, rgl_
 rgl_status_t rgl_entity_destroy(rgl_entity_t entity)
 {
     if (!fn_rgl_entity_destroy) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_entity_destroy(entity);
 }
 
@@ -217,6 +251,7 @@ rgl_status_t rgl_entity_destroy(rgl_entity_t entity)
 rgl_status_t rgl_entity_set_transform(rgl_entity_t entity, const rgl_mat3x4f* transform)
 {
     if (!fn_rgl_entity_set_transform) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_entity_set_transform(entity, transform);
 }
 
@@ -224,6 +259,8 @@ rgl_status_t rgl_entity_set_transform(rgl_entity_t entity, const rgl_mat3x4f* tr
 rgl_status_t rgl_scene_set_time(rgl_scene_t scene, uint64_t nanoseconds)
 {
     if (!fn_rgl_scene_set_time) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
+    if (GSceneTimeTraceForTest) GSceneTimeTraceForTest(nanoseconds);
     return fn_rgl_scene_set_time(scene, nanoseconds);
 }
 
@@ -403,6 +440,14 @@ rgl_status_t rgl_node_points_udp_publish(
         node, lidar_model, udp_options, device_ip, dest_ip, dest_port);
 }
 
+// 29b. rgl_node_points_udp_publish_set_time_offset
+rgl_status_t rgl_node_points_udp_publish_set_time_offset(
+    rgl_node_t node, uint64_t capture_id, int64_t offset_ns)
+{
+    if (!fn_rgl_node_points_udp_publish_set_time_offset) return RGL_INVALID_STATE;
+    return fn_rgl_node_points_udp_publish_set_time_offset(node, capture_id, offset_ns);
+}
+
 // 30. rgl_get_extension_info
 rgl_status_t rgl_get_extension_info(rgl_extension_t extension, int32_t* out_available)
 {
@@ -418,24 +463,33 @@ rgl_status_t rgl_get_extension_info(rgl_extension_t extension, int32_t* out_avai
 rgl_status_t rgl_mesh_set_bone_weights(rgl_mesh_t mesh, const rgl_bone_weights_t* bone_weights, int32_t bone_weights_count)
 {
     if (!fn_rgl_mesh_set_bone_weights) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_mesh_set_bone_weights(mesh, bone_weights, bone_weights_count);
 }
 // 32. rgl_mesh_set_restposes
 rgl_status_t rgl_mesh_set_restposes(rgl_mesh_t mesh, const rgl_mat3x4f* restposes, int32_t bones_count)
 {
     if (!fn_rgl_mesh_set_restposes) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_mesh_set_restposes(mesh, restposes, bones_count);
 }
 // 33. rgl_entity_set_pose_world
 rgl_status_t rgl_entity_set_pose_world(rgl_entity_t entity, const rgl_mat3x4f* pose, int32_t bones_count)
 {
     if (!fn_rgl_entity_set_pose_world) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
     return fn_rgl_entity_set_pose_world(entity, pose, bones_count);
 }
 
 // ---------------------------------------------------------------------------
 // RGLDynLoader implementation
 // ---------------------------------------------------------------------------
+
+// The optional per-capture time offset of newer UDP extensions (nullptr in older libraries).
+static fn_rgl_node_points_udp_publish_set_time_offset_t ResolveUdpTimeOffset(void* Lib)
+{
+    return (fn_rgl_node_points_udp_publish_set_time_offset_t)dlsym(Lib, "rgl_node_points_udp_publish_set_time_offset");
+}
 
 #define LOAD_FN(name) \
     fn_##name = (fn_##name##_t)dlsym(Handle, #name); \
@@ -492,6 +546,10 @@ bool RGLDynLoader::Load(const char* LibPath)
     LOAD_FN(rgl_mesh_set_restposes)
     LOAD_FN(rgl_entity_set_pose_world)
 
+    // Optional: absent in older UDP extensions, so no warning (the wall stamp
+    // mode refuses UDP outputs without it; see RGLUdpStamp.h).
+    fn_rgl_node_points_udp_publish_set_time_offset = ResolveUdpTimeOffset(Handle);
+
     if (!allResolved)
     {
         fprintf(stderr, "RGLDynLoader: some symbols could not be resolved, but library is loaded.\n");
@@ -545,6 +603,7 @@ void RGLDynLoader::Unload()
     fn_rgl_mesh_set_bone_weights = nullptr;
     fn_rgl_mesh_set_restposes = nullptr;
     fn_rgl_entity_set_pose_world = nullptr;
+    fn_rgl_node_points_udp_publish_set_time_offset = nullptr;
 }
 
 bool RGLDynLoader::IsLoaded()
@@ -555,6 +614,55 @@ bool RGLDynLoader::IsLoaded()
 bool RGLDynLoader::IsSkeletalApiAvailable()
 {
     return fn_rgl_mesh_set_bone_weights && fn_rgl_mesh_set_restposes && fn_rgl_entity_set_pose_world;
+}
+
+bool RGLDynLoader::IsUdpTimeOffsetAvailable()
+{
+    return fn_rgl_node_points_udp_publish_set_time_offset != nullptr;
+}
+
+void RGLDynLoader::AddBeforeSyncAll(const void* Owner, std::function<void()> Hook)
+{
+    RemoveBeforeSyncAll(Owner);
+    GBeforeSyncAll.emplace_back(Owner, std::move(Hook));
+}
+
+void RGLDynLoader::RemoveBeforeSyncAll(const void* Owner)
+{
+    for (auto It = GBeforeSyncAll.begin(); It != GBeforeSyncAll.end();)
+    {
+        It = (It->first == Owner) ? GBeforeSyncAll.erase(It) : It + 1;
+    }
+}
+
+void RGLDynLoader::SetSceneTimeTraceForTest(std::function<void(uint64_t)> Trace)
+{
+    GSceneTimeTraceForTest = std::move(Trace);
+}
+
+bool RGLDynLoader::UseUdpSymbolsFromForTest(const char* LibPath)
+{
+    static void* TestHandle = nullptr;
+    if (TestHandle)
+    {
+        dlclose(TestHandle);
+        TestHandle = nullptr;
+    }
+    void* From = Handle;
+    if (LibPath)
+    {
+        TestHandle = dlopen(LibPath, RTLD_NOW | RTLD_LOCAL);
+        if (!TestHandle)
+        {
+            fprintf(stderr, "RGLDynLoader: test dlopen failed: %s\n", dlerror());
+            return false;
+        }
+        From = TestHandle;
+    }
+    // The same resolution as Load for the UDP extension's optional entry points.
+    fn_rgl_get_extension_info = From ? (fn_rgl_get_extension_info_t)dlsym(From, "rgl_get_extension_info") : nullptr;
+    fn_rgl_node_points_udp_publish_set_time_offset = From ? ResolveUdpTimeOffset(From) : nullptr;
+    return true;
 }
 
 // --- RclcppBridge dynamic loader ---

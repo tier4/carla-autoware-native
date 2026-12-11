@@ -190,6 +190,12 @@ enum class StampEventType {
   EpisodeChange, EpisodeDrop
 };
 
+// The monotonic guard that raised a NonMono event (None for other events).
+//   Publisher: CheckMonotonic, per publisher_id (e.g. an IMU stream).
+//   Frame: the guard of the frame stamp (/clock and every frame-synchronous
+//   output), kept by the caller and reported with ReportFrameNonMono.
+enum class StampGuard : uint8_t { None, Publisher, Frame };
+
 // value_ns per type:
 //   Jump: size of the forward jump; Drift: e_before (signed);
 //   WallJump: (delta real) - (delta mono); NonMono: offending stamp - last stamp;
@@ -204,6 +210,8 @@ struct StampEvent {
   uint64_t frame;
   int64_t s_ns;
   int64_t value_ns;
+  StampGuard guard = StampGuard::None;  // NonMono only
+  uint32_t publisher_id = 0;            // guard == Publisher only
 };
 
 struct StampLookup {
@@ -358,11 +366,21 @@ public:
     if (stamp_ns <= it->second) {
       Emit(StampEventType::NonMono,
            stamp_clock_detail::Sat(static_cast<__int128>(stamp_ns) - it->second));
+      _events.back().guard = StampGuard::Publisher;
+      _events.back().publisher_id = publisher_id;
       // +1 in 128 bit; saturates at INT64_MAX (still reported as NonMono).
       stamp_ns = stamp_clock_detail::Sat(static_cast<__int128>(it->second) + 1);
     }
     it->second = stamp_ns;
     return stamp_ns;
+  }
+
+  // Raises a NonMono event for a correction made by the caller's guard of
+  // the frame stamp (value_ns = offending stamp - last stamp), in the context
+  // of the latest tick.
+  void ReportFrameNonMono(int64_t value_ns) {
+    Emit(StampEventType::NonMono, value_ns);
+    _events.back().guard = StampGuard::Frame;
   }
 
   std::vector<StampEvent> DrainEvents() {

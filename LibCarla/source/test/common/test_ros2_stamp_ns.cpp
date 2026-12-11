@@ -275,7 +275,52 @@ TEST(Ros2StampNs, RuntimeFrameStampNeverGoesBack) {
   const auto fin = ReadLines(dir.path / "final");
   ASSERT_EQ(fin.size(), 1u);
   EXPECT_TRUE(Contains(fin[0], " count_frame_nonmono=2"));
-  EXPECT_TRUE(Contains(fin[0], " count_nonmono=0"));
+  // Each correction of the frame guard is also a nonmono event (counted in
+  // count_nonmono), named as the frame guard's, at the tick that caused it.
+  EXPECT_TRUE(Contains(fin[0], " count_nonmono=2"));
+  EXPECT_TRUE(Contains(fin[0], " count_tick_nonadvance=2"));
+  std::vector<std::string> nonmono;
+  for (const auto &line : ReadLines(dir.path / "events.log"))
+    if (Contains(line, "event=nonmono ")) nonmono.push_back(line);
+  ASSERT_EQ(nonmono.size(), 2u);
+  EXPECT_TRUE(Contains(nonmono[0], " frame=2 "));
+  EXPECT_TRUE(Contains(nonmono[0], " guard=frame"));
+  EXPECT_FALSE(Contains(nonmono[0], "publisher_id="));
+  EXPECT_TRUE(Contains(nonmono[1], " frame=3 "));
+  EXPECT_TRUE(Contains(nonmono[1], " guard=frame"));
+}
+
+TEST(Ros2StampNs, RuntimeRecoveryTickAfterAStallIsANonMonoEvent) {
+  // A stall: simulation time stays, then moves on by less than the stamp the
+  // guard already handed out. The recovery tick raises no tick_nonadvance;
+  // the guard's correction must still reach events.log (as nonmono).
+  TempDir dir;
+  ASSERT_FALSE(dir.path.empty());
+  StampClockConfig cfg = WallConfig();
+  cfg.log_dir = dir.path.string();
+  StampClockRuntime rt(cfg, 1);
+  std::string error;
+  ASSERT_TRUE(rt.Start(&error)) << error;
+  const auto a = rt.OnTickAt(1, 1, kS0, 100 * kSec, 1 * kSec);
+  const auto b = rt.OnTickAt(1, 2, kS0, 100 * kSec + 25'000'000, 1 * kSec + 25'000'000);
+  // Moves on by 1 ns: P(s) = *a + 1 = *b, which the guard lifts to *b + 1.
+  const auto c = rt.OnTickAt(1, 3, kS0 + 1, 100 * kSec + 50'000'000, 1 * kSec + 50'000'000);
+  ASSERT_TRUE(a && b && c);
+  EXPECT_EQ(*b, *a + 1);
+  EXPECT_EQ(*c, *b + 1);
+  ASSERT_TRUE(rt.Finish(&error)) << error;
+  const auto fin = ReadLines(dir.path / "final");
+  ASSERT_EQ(fin.size(), 1u);
+  EXPECT_TRUE(Contains(fin[0], " count_tick_nonadvance=1"));
+  EXPECT_TRUE(Contains(fin[0], " count_nonmono=2"));
+  bool recovery = false;
+  for (const auto &line : ReadLines(dir.path / "events.log"))
+    if (Contains(line, "event=nonmono ") && Contains(line, " frame=3 ")) {
+      recovery = true;
+      EXPECT_TRUE(Contains(line, " value_ns=0 ")) << line;
+      EXPECT_TRUE(Contains(line, " guard=frame")) << line;
+    }
+  EXPECT_TRUE(recovery);
 }
 
 TEST(Ros2StampNs, RuntimeImuStampIsMonotonicPerPublisherAndDropsBeforeEpisodeLowerBound) {
@@ -320,6 +365,13 @@ TEST(Ros2StampNs, RuntimeImuStampIsMonotonicPerPublisherAndDropsBeforeEpisodeLow
   EXPECT_TRUE(Contains(fin[0], " count_episode_change=1"));
   EXPECT_TRUE(Contains(fin[0], " count_episode_drop=1"));
   EXPECT_TRUE(Contains(fin[0], " count_nonmono=1"));
+  bool imu_nonmono = false;
+  for (const auto &line : ReadLines(dir.path / "events.log"))
+    if (Contains(line, "event=nonmono ")) {
+      imu_nonmono = true;
+      EXPECT_TRUE(Contains(line, " guard=publisher publisher_id=3")) << line;
+    }
+  EXPECT_TRUE(imu_nonmono);
 }
 
 TEST(Ros2StampNs, RuntimeOnlySentStampsMoveTheNextEpisode) {
@@ -579,4 +631,78 @@ TEST(Ros2StampNs, PacerStopReturnsTheDroppedCount) {
   EXPECT_EQ(pacer.Stop(), 0u);
   ImuPacer never_started;
   EXPECT_EQ(never_started.Stop(), 0u);
+}
+
+// --- per-run capture ids, failed captures, the finish hook (LiDAR UDP) ------
+
+TEST(Ros2StampNs, RuntimeCaptureIdsArePerRunAndPerLidar) {
+  StampClockRuntime run1(WallConfig(), 1);
+  EXPECT_EQ(run1.NextCaptureId("a"), 1u);
+  EXPECT_EQ(run1.NextCaptureId("a"), 2u);
+  EXPECT_EQ(run1.NextCaptureId("b"), 1u);
+  EXPECT_EQ(run1.NextCaptureId("a"), 3u);
+  // Another run starts again at 1: the numbering belongs to the run.
+  StampClockRuntime run2(WallConfig(), 2);
+  EXPECT_EQ(run2.NextCaptureId("a"), 1u);
+}
+
+TEST(Ros2StampNs, RuntimeCountsFailedCapturesInFinal) {
+  TempDir dir;
+  ASSERT_FALSE(dir.path.empty());
+  StampClockConfig cfg = WallConfig();
+  cfg.log_dir = dir.path.string();
+  StampClockRuntime rt(cfg, 1);
+  std::string error;
+  ASSERT_TRUE(rt.Start(&error)) << error;
+  ASSERT_TRUE(rt.OnTickAt(1, 1, kS0, 100 * kSec, 1 * kSec));
+  rt.CountCaptureFailed();
+  rt.CountCaptureFailed();
+  ASSERT_TRUE(rt.Finish(&error)) << error;
+  const auto fin = ReadLines(dir.path / "final");
+  ASSERT_EQ(fin.size(), 1u);
+  EXPECT_TRUE(Contains(fin[0], " count_capture_failed=2"));
+}
+
+TEST(Ros2StampNs, RuntimeFinishHookRunsOnceBeforeFinal) {
+  TempDir dir;
+  ASSERT_FALSE(dir.path.empty());
+  StampClockConfig cfg = WallConfig();
+  cfg.log_dir = dir.path.string();
+  int calls = 0;
+  {
+    StampClockRuntime rt(cfg, 1);
+    std::string error;
+    ASSERT_TRUE(rt.Start(&error)) << error;
+    ASSERT_TRUE(rt.OnTickAt(1, 1, kS0, 100 * kSec, 1 * kSec));
+    // The hook may still record (a capture in flight): it runs outside the lock, before final.
+    rt.SetFinishHook([&] {
+      ++calls;
+      CaptureRecord c;
+      c.episode = 1;
+      c.lidar = "late";
+      c.capture_id = 1;
+      rt.WriteCapture(c);
+    });
+    ASSERT_TRUE(rt.Finish(&error)) << error;
+    EXPECT_EQ(calls, 1);
+    const auto fin = ReadLines(dir.path / "final");
+    ASSERT_EQ(fin.size(), 1u);
+    EXPECT_TRUE(Contains(fin[0], " captures_late=1"));
+  }
+  EXPECT_EQ(calls, 1);  // not again on destruction
+  // Without Finish, the hook runs on destruction (the output must stop using it).
+  int detached = 0;
+  {
+    StampClockRuntime rt(WallConfig(), 3);
+    rt.SetFinishHook([&] { ++detached; });
+  }
+  EXPECT_EQ(detached, 1);
+  // A cleared hook does not run.
+  int cleared = 0;
+  {
+    StampClockRuntime rt(WallConfig(), 4);
+    rt.SetFinishHook([&] { ++cleared; });
+    rt.SetFinishHook(nullptr);
+  }
+  EXPECT_EQ(cleared, 0);
 }

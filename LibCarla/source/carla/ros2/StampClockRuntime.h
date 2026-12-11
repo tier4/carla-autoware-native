@@ -67,9 +67,12 @@ public:
   /// Count key (in final) of the frame stamps held at the previous frame
   /// stamp + 1 ns. The frame stamp (/clock and every frame-synchronous
   /// output) has its own guard here, apart from the per-publisher guard of
-  /// the StampClock (keyed by stream id). Within an episode P is strictly
-  /// increasing, so the guard acts only on a tick that does not advance
-  /// (also reported as tick_nonadvance). It starts afresh at every episode
+  /// the StampClock (keyed by stream id). Every correction is also written
+  /// as a nonmono event with guard=frame (so count_nonmono includes these;
+  /// this key counts the frame guard's share). Within an episode P is
+  /// strictly increasing over advancing ticks, so the guard acts on a tick
+  /// that does not advance and on the first ticks after such a stall that
+  /// have not yet passed the stamp handed out. It starts afresh at every episode
   /// change: across episodes the order is kept by the episode lower bound
   /// (the new episode starts strictly after every stamp actually sent); a
   /// guard over the episodes would move the first frame stamp away from
@@ -81,7 +84,12 @@ public:
   /// destroyed, or the end of the run).
   static constexpr const char *kPendingDroppedKey = "episode_pending_dropped";
 
+  /// Count key (in final) of the LiDAR captures that were given a capture_id
+  /// but whose output failed (no captures.log line; the id is a gap).
+  static constexpr const char *kCaptureFailedKey = "capture_failed";
+
   using FatalHandler = std::function<void(const std::string &)>;
+  using FinishHook = std::function<void()>;
 
   StampClockRuntime(StampClockConfig config, uint64_t run_id)
       : _config(config), _clock(std::move(config), run_id), _run_id(run_id) {
@@ -95,6 +103,17 @@ public:
     }
     _counts[kPendingDroppedKey] = 0;
     _counts[kFrameNonMonoKey] = 0;
+    _counts[kCaptureFailedKey] = 0;
+  }
+
+  /// Runs the finish hook if Finish never did (see SetFinishHook).
+  ~StampClockRuntime() {
+    FinishHook hook;
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      hook.swap(_finish_hook);
+    }
+    if (hook) hook();
   }
 
   StampClockRuntime(const StampClockRuntime &) = delete;
@@ -108,6 +127,29 @@ public:
   void SetFatalHandler(FatalHandler handler) {
     std::lock_guard<std::mutex> lock(_mutex);
     _fatal_handler = std::move(handler);
+  }
+
+  /// One hook (nullptr clears it) that runs once, outside the lock, at the
+  /// start of Finish, or on destruction if Finish never ran. An output with
+  /// records still in flight (e.g. LiDAR captures whose packets are sent
+  /// asynchronously) writes them there and stops using this object.
+  void SetFinishHook(FinishHook hook) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _finish_hook = std::move(hook);
+  }
+
+  /// The next capture_id of `lidar` in this run: 1, 2, 3, ... Taking an id
+  /// uses it up; a capture that then fails leaves a gap in captures.log
+  /// (and is counted with CountCaptureFailed).
+  uint64_t NextCaptureId(const std::string &lidar) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return ++_capture_ids[lidar];
+  }
+
+  /// Counts a capture whose output failed after it took its capture_id.
+  void CountCaptureFailed() {
+    std::lock_guard<std::mutex> lock(_mutex);
+    ++_counts[kCaptureFailedKey];
   }
 
   /// Creates the log directory if needed and opens the records. False (with
@@ -166,7 +208,12 @@ public:
     _tick_episode = episode;
     int64_t stamp = _clock.Lookup(s_ns).stamp_ns;
     // A tick that does not advance must not move the frame stamp back.
+    // Each correction is also a nonmono event (guard=frame in events.log,
+    // counted in count_nonmono): the recovery tick after a stall advances
+    // (no tick_nonadvance) and may still be corrected.
     if (same_episode && _have_last_frame_out && stamp <= _last_frame_out) {
+      _clock.ReportFrameNonMono(
+          stamp_clock_detail::Sat(static_cast<__int128>(stamp) - _last_frame_out));
       stamp = stamp_clock_detail::Sat(static_cast<__int128>(_last_frame_out) + 1);
       ++_counts[kFrameNonMonoKey];
     }
@@ -204,6 +251,12 @@ public:
   int64_t FrameSimNs() const {
     std::lock_guard<std::mutex> lock(_mutex);
     return _frame_s_ns;
+  }
+
+  /// Frame number of the latest tick (as given to OnTick).
+  uint64_t FrameNumber() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _last_frame;
   }
 
   /// Stamp of an IMU sample taken lag_ns before the latest tick, for the
@@ -299,6 +352,12 @@ public:
   /// failed (fatal), the log failed at any time, was never started, or final
   /// was written already; no final is left behind then.
   bool Finish(std::string *error) {
+    FinishHook hook;
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      hook.swap(_finish_hook);
+    }
+    if (hook) hook();
     std::lock_guard<std::mutex> lock(_mutex);
     if (_finished) {
       if (error) *error = "final already written";
@@ -367,6 +426,8 @@ private:
   StampClockLog _log;
   const uint64_t _run_id;
   FatalHandler _fatal_handler;
+  FinishHook _finish_hook;
+  std::map<std::string, uint64_t> _capture_ids;
   bool _started = false;
   bool _finished = false;
   bool _have_tick = false;

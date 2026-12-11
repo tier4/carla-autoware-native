@@ -12,7 +12,14 @@
 #include <util/disable-ue4-macros.h>
 #include <rgl/api/core.h>
 #include <rgl/api/extensions/ros2.h>
+#include "RGLUdpStamp.h"
 #include <util/enable-ue4-macros.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
 
 /// Point cloud format definitions matching AWSIM's PointCloudFormatLibrary.
 /// See: AWSIM/Assets/Awsim/Scripts/Entity/Sensor/Lidar/PointCloudFormatLibrary.cs
@@ -64,6 +71,13 @@ struct FRGLSession
     bool bRos2Active = false;
     bool bUdpActive = false;
 
+    // ---- Wall stamp mode of the UDP packets (-ros2-stamp-clock=wall; see RGLUdpStamp.h) ----
+    bool bUdpWallStamp = false;                // set with the UDP node when the run is in wall mode
+    std::string UdpStampLidar;                 // name in captures.log ("udp-<dest ip>-<dest port>")
+    RGLUdpStamp::FPacketTiming UdpTiming;      // packet timing of the model and return count
+    bool bUdpPending = false;                  // a capture whose graph run was started, outcome not yet known
+    RGLUdpStamp::FCapture UdpPending;
+
     // ---- Self cutout (rgl_self_cutout_radius; see IRGLBackend::SetSelfCutout) ----
     TWeakObjectPtr<AActor> SelfCutoutVehicle;
     float SelfCutoutRadiusCm = 0.0f;           // <= 0 = off
@@ -93,11 +107,22 @@ struct FRGLSession
 class FRGLBackendImpl : public IRGLBackend
 {
 public:
-    virtual ~FRGLBackendImpl() = default;
+    virtual ~FRGLBackendImpl();
 
     virtual FRGLSessionHandle CreateSession(const FRGLSessionConfig& Config, UWorld* World) override;
     virtual void DestroySession(FRGLSessionHandle Handle) override;
     virtual void SetSimulationTime(double InSimulationTime) override { SimulationTime = InSimulationTime; }
+    virtual void SetStampClock(carla::ros2::StampClockRuntime* InClock, uint32 InEpisode) override;
+
+    /// Test seam: called at each step of a wall-mode UDP capture, in order. Step / A / B:
+    /// "scene_time" / scene time ns / its frame, "offset" / interval k / o_c, "run" / capture_id / 0,
+    /// "commit" / capture_id / 0, "fail" / capture_id / 0.
+    using FUdpStampTrace = std::function<void(const char* Step, int64_t A, int64_t B)>;
+    void SetUdpStampTraceForTest(FUdpStampTrace InTrace) { UdpStampTrace = std::move(InTrace); }
+
+    /// Settles every capture still in flight. Runs right before any call that synchronizes all RGL graphs (a hook
+    /// of the loader), and at the run's end and the backend's destruction.
+    void FlushUdpCaptures();
     virtual FRGLTickResult Tick(
         FRGLSessionHandle Handle,
         const FTransform& SensorWorldTransform,
@@ -110,6 +135,22 @@ public:
 
 private:
     double SimulationTime = -1.0;  // Elapsed since episode start; -1 = not set
+    carla::ros2::StampClockRuntime* StampClock = nullptr;  // wall stamp mode only (see SetStampClock)
+    uint32 StampClockEpisode = 0;
+    std::map<std::string, const FRGLSession*> UdpWallNames;  // wall-mode UDP outputs alive, by name
+    std::vector<FRGLSession*> UdpPendingSessions;            // sessions with a capture in flight
+    FUdpStampTrace UdpStampTrace;
+
+    /// Wall mode: whether the requested UDP output must be refused (fatal for the run, logged).
+    bool RefuseWallUdp(const FLidarDescription& Desc);
+    /// Wall mode: marks a session whose UDP node was created.
+    void SetUpWallUdp(FRGLSession* Session, const FLidarDescription& Desc);
+    /// Settles one session's capture in flight: recorded when its UDP node finished without error, otherwise
+    /// counted as failed. Called before anything synchronizes that session's graph: by FlushUdpCaptures (before a
+    /// call that synchronizes all graphs), at the start of its Tick (its own node updates synchronize its graph)
+    /// and in DestroySession.
+    void SettleUdpCapture(FRGLSession* Session);
+    void TraceUdp(const char* Step, int64_t A, int64_t B) const { if (UdpStampTrace) UdpStampTrace(Step, A, B); }
 
     /// Generate ray pattern transforms for the given session.
     /// Returns the total number of rays generated.

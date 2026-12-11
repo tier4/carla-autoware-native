@@ -71,6 +71,15 @@ rgl_status_t rgl_node_points_udp_publish(
     const char* dest_ip,
     int32_t dest_port);
 
+// Optional (newer UDP extensions only): sets the time offset added to the
+// scene time in the packet timestamps of the next graph runs. Looked up with
+// dlsym without warning; when absent the wrapper returns RGL_INVALID_STATE
+// without calling anything (see RGLDynLoader::IsUdpTimeOffsetAvailable).
+rgl_status_t rgl_node_points_udp_publish_set_time_offset(
+    rgl_node_t node,
+    uint64_t capture_id,
+    int64_t offset_ns);
+
 #ifdef __cplusplus
 }
 #endif

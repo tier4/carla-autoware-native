@@ -166,6 +166,32 @@ TEST_F(StampClockLogTest, WritesKeyValueLines) {
   EXPECT_EQ(fn[0]["captures_lidar_front"], "1");
 }
 
+TEST_F(StampClockLogTest, NonMonoEventsNameTheirGuard) {
+  StampClockLog log;
+  ASSERT_TRUE(log.Open(dir, 77)) << log.error();
+  StampEvent frame{StampEventType::NonMono, 1, 10, 1, 5, 200, -3};
+  frame.guard = StampGuard::Frame;
+  StampEvent pub{StampEventType::NonMono, 2, 11, 1, 6, 250, -4};
+  pub.guard = StampGuard::Publisher;
+  pub.publisher_id = 4294967295u;
+  log.WriteEvent(frame);
+  log.WriteEvent(pub);
+  log.WriteEvent({StampEventType::Jump, 3, 12, 1, 7, 300, 60});
+  ASSERT_TRUE(log.ok()) << log.error();
+  auto ev = ReadLines(dir + "/events.log");
+  ASSERT_EQ(ev.size(), 3u);
+  EXPECT_EQ(ev[0]["event"], "nonmono");
+  EXPECT_EQ(ev[0]["value_ns"], "-3");
+  EXPECT_EQ(ev[0]["guard"], "frame");
+  EXPECT_EQ(ev[0].count("publisher_id"), 0u);
+  EXPECT_EQ(ev[1]["event"], "nonmono");
+  EXPECT_EQ(ev[1]["guard"], "publisher");
+  EXPECT_EQ(ev[1]["publisher_id"], "4294967295");
+  // Other events keep the plain line.
+  EXPECT_EQ(ev[2].count("guard"), 0u);
+  EXPECT_EQ(ev[2].count("publisher_id"), 0u);
+}
+
 TEST_F(StampClockLogTest, AllEventTypeNames) {
   StampClockLog log;
   ASSERT_TRUE(log.Open(dir, 1));

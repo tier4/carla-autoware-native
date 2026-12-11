@@ -154,6 +154,8 @@ void ARGLLidar::PostPhysTick(UWorld* World, ELevelTick TickType, float DeltaSeco
         if (UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(World))
         {
             RGLBackend->SetSimulationTime(Episode->GetElapsedGameTime());
+            // Wall stamp mode: the UDP packets take their time offset from the run's StampClock (nullptr in sim).
+            RGLBackend->SetStampClock(Episode->GetStampClock(), Episode->GetStampClockEpisode());
         }
     }
 
@@ -249,6 +251,11 @@ void ARGLLidar::CreateRGLGraph()
     auto FmtAttr = GetAttribute(TEXT("rgl_lidar_pointcloud_format"));
     Config.Ros2Format = FmtAttr.has_value() ? FmtAttr->Value : TEXT("PointXYZIRCAEDT");
 
+    // The UDP output is checked against the wall stamp mode when the session creates it.
+    if (UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(GetWorld()))
+    {
+        Backend->SetStampClock(Episode->GetStampClock(), Episode->GetStampClockEpisode());
+    }
     RGLSessionHandle = Backend->CreateSession(Config, GetWorld());
     if (!RGLSessionHandle)
     {

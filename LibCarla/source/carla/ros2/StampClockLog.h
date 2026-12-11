@@ -119,13 +119,20 @@ public:
     return true;
   }
 
-  // Flushed immediately.
+  // Flushed immediately. A nonmono event also names the guard that raised it:
+  // " guard=frame", or " guard=publisher publisher_id=<id>".
   void WriteEvent(const StampEvent &e) {
     if (!_ok || !_events) return;
     Print(_events, "event=%s run_id=%llu episode=%u seq=%llu mono_ns=%lld frame=%llu "
-                   "s_ns=%lld value_ns=%lld\n",
+                   "s_ns=%lld value_ns=%lld",
           StampEventTypeName(e.type), U(_run_id), e.episode, U(e.seq), S(e.mono_ns),
           U(e.frame), S(e.s_ns), S(e.value_ns));
+    if (e.guard == StampGuard::Frame) {
+      Print(_events, "%s", " guard=frame");
+    } else if (e.guard == StampGuard::Publisher) {
+      Print(_events, " guard=publisher publisher_id=%u", static_cast<unsigned>(e.publisher_id));
+    }
+    Print(_events, "%s", "\n");
     Flush(_events);
   }
 
