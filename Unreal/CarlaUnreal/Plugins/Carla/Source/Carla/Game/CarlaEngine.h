@@ -30,11 +30,21 @@
 #include <util/ue-header-guard-end.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 
 class UCarlaSettings;
 struct FEpisodeSettings;
+
+// Forward declaration only (no ROS 2 header): FCarlaEngine is embedded by
+// value in UCarlaGameInstance, so its layout must not depend on WITH_ROS2
+// (a private definition of this module).
+namespace carla {
+namespace ros2 {
+  class StampClockRuntime;
+}  // namespace ros2
+}  // namespace carla
 
 class FCarlaEngine : private NonCopyable
 {
@@ -156,7 +166,23 @@ private:
   /// played (a local mover the mirror does not stop), right before capture.
   void RestorePlayedPoses();
 
+  /// Reads -ros2-stamp-* and, in wall mode, creates the StampClock and opens
+  /// its records. Prints the start line. False (after logging the reason) if
+  /// the server must not start.
+  bool SetUpStampClock(const UCarlaSettings &Settings);
+
+  /// Wall mode, after the episode updated the StampClock for a tick: reports
+  /// a log failure once. (Fatal errors are handled where they are raised.)
+  void CheckStampClock();
+
   bool bIsRunning = false;
+
+  /// Wall mode only (-ros2-stamp-clock=wall); nullptr in sim mode and in
+  /// builds without ROS 2 (only used inside WITH_ROS2).
+  std::shared_ptr<carla::ros2::StampClockRuntime> StampClock;
+
+  /// Episodes begun in this run (the StampClock episode number).
+  uint32_t StampClockEpisodes = 0u;
 
   bool bSynchronousMode = false;
 

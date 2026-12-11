@@ -33,9 +33,19 @@
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include <util/ue-header-guard-end.h>
 
+#include <memory>
+
 #include "CarlaEpisode.generated.h"
 
 class AWalkerBase;
+
+// Forward declaration only (no ROS 2 header): the members below keep the
+// same layout in every module, with or without WITH_ROS2.
+namespace carla {
+namespace ros2 {
+  class StampClockRuntime;
+}  // namespace ros2
+}  // namespace carla
 
 /// A simulation episode.
 ///
@@ -92,6 +102,23 @@ public:
   auto GetId() const
   {
     return Id;
+  }
+
+  /// The run's StampClock in wall mode (-ros2-stamp-clock=wall), nullptr in
+  /// the default sim mode and in builds without ROS 2. Owned by FCarlaEngine; valid while this
+  /// episode is the current one. Output paths outside the native ROS 2
+  /// interface (e.g. the RGL UDP packets) stamp their data through it
+  /// (WithClock, WriteCapture), after the episode updated it for the frame.
+  carla::ros2::StampClockRuntime *GetStampClock() const
+  {
+    return StampClock.get();
+  }
+
+  /// The episode number the StampClock knows this episode by (1 for
+  /// the first episode of the run, +1 per later one; 0 in sim mode).
+  uint32 GetStampClockEpisode() const
+  {
+    return StampClockEpisode;
   }
 
   /// Return the name of the map loaded in this episode.
@@ -431,12 +458,8 @@ private:
   {
     ElapsedGameTime += DeltaSeconds;
     SetVisualGameTime(VisualGameTime + DeltaSeconds);
-    #if defined(WITH_ROS2)
-    auto ROS2 = carla::ros2::ROS2::GetInstance();
-    if (ROS2->IsEnabled())
-      ROS2->SetTimestamp(GetElapsedGameTime());
-    #endif
-
+    // Simulation time is s_k now and nothing of frame k is output yet.
+    PublishFrameTime();
   }
 
   /// Multi-GPU secondary: adopt the primary's clocks for the frame being
@@ -446,12 +469,20 @@ private:
   {
     ElapsedGameTime = InElapsedGameTime;
     SetVisualGameTime(InVisualGameTime);
-    #if defined(WITH_ROS2)
-    auto ROS2 = carla::ros2::ROS2::GetInstance();
-    if (ROS2->IsEnabled())
-      ROS2->SetTimestamp(GetElapsedGameTime());
-    #endif
+    // Wall mode is refused on a secondary at start, so this is the sim path.
+    PublishFrameTime();
   }
+
+  /// Sets the frame stamp of the outputs for the current simulation time.
+  /// Sim mode: ROS2::SetTimestamp(seconds), as before. Wall mode: advances the
+  /// StampClock to s_k (one interval per tick) and sets the ROS 2 frame stamp
+  /// to P(s_k).
+  void PublishFrameTime();
+
+  // See GetStampClock / GetStampClockEpisode (set by FCarlaEngine in wall
+  // mode only; never set without ROS 2).
+  std::shared_ptr<carla::ros2::StampClockRuntime> StampClock;
+  uint32 StampClockEpisode = 0u;
 
   const uint64 Id = 0u;
 

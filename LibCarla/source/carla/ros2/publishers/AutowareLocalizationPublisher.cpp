@@ -5,6 +5,7 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "carla/ros2/publishers/AutowareLocalizationPublisher.h"
+#include "carla/ros2/publishers/PublishTally.h"
 
 #include "carla/Logging.h"
 #include "carla/ros2/middleware/QosProfile.h"
@@ -165,11 +166,14 @@ bool AutowareLocalizationPublisher::Write(
 }
 
 bool AutowareLocalizationPublisher::Publish() {
-  bool ok = true;
-  ok &= _impl->odometry.Publish();
-  ok &= _impl->acceleration.Publish();
-  ok &= _impl->tf.Publish();
-  return ok;
+  // All three carry the stamp (odometry and acceleration in their header,
+  // the transform in its header; see Write).
+  PublishTally tally;
+  tally.Add(_impl->odometry.Publish(), true);
+  tally.Add(_impl->acceleration.Publish(), true);
+  tally.Add(_impl->tf.Publish(), true);
+  _any_sent = tally.any_stamped;
+  return tally.all;
 }
 
 }  // namespace ros2

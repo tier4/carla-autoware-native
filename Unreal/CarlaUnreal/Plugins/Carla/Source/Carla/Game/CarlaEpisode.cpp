@@ -5,6 +5,7 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "Carla/Game/CarlaEpisode.h"
+#include "Carla/Game/CarlaEngine.h"
 #include "Carla/OpenDrive/OpenDrive.h"
 #include "Carla.h"
 #include "Carla/Game/CarlaStatics.h"
@@ -24,6 +25,10 @@
 #include <carla/MsgPack.h>
 #include <carla/opendrive/OpenDriveParser.h>
 #include <carla/rpc/String.h>
+#if defined(WITH_ROS2)
+#include <carla/ros2/Ros2StampNs.h>
+#include <carla/ros2/StampClockRuntime.h>
+#endif
 #include <util/enable-ue4-macros.h>
 
 #include <util/ue-header-guard-begin.h>
@@ -341,6 +346,33 @@ bool UCarlaEpisode::LoadNewOpendriveEpisode(
   }
 
   return true;
+}
+
+void UCarlaEpisode::PublishFrameTime()
+{
+  #if defined(WITH_ROS2)
+  auto ROS2 = carla::ros2::ROS2::GetInstance();
+  if (StampClock)
+  {
+    // Wall mode: one interval per tick, int64 ns only. The ROS 2 frame stamp
+    // (and /clock) is P(s_k); simulation time itself is not changed.
+    const int64_t SimNs = carla::ros2::SimTimeNs(ElapsedGameTime);
+    const std::optional<int64_t> StampNs = StampClock->OnTick(
+        StampClockEpisode, FCarlaEngine::GetFrameCounter(), SimNs);
+    if (!StampNs)
+    {
+      // The run failed (the fatal handler reported it): output nothing more,
+      // and never reuse the previous frame stamp.
+      ROS2->DisableOutputs();
+      return;
+    }
+    if (ROS2->IsEnabled())
+      ROS2->SetTimestampNs(*StampNs);
+    return;
+  }
+  if (ROS2->IsEnabled())
+    ROS2->SetTimestamp(GetElapsedGameTime());
+  #endif
 }
 
 void UCarlaEpisode::ApplySettings(const FEpisodeSettings &Settings)

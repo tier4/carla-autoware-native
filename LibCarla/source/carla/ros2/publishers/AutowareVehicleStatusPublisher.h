@@ -99,9 +99,14 @@ public:
   /// two-argument overload (0,0 before the first call).
   bool Publish() override;
 
+  /// True if the last Publish() sent at least one of its topics that carry
+  /// the stamp (Publish() itself returns true only when all were sent).
+  bool AnySent() const { return _any_sent; }
+
 private:
   class Impl;
   std::shared_ptr<Impl> _impl;
+  bool _any_sent{false};
   std::int32_t _seconds{0};
   std::uint32_t _nanoseconds{0};
 };

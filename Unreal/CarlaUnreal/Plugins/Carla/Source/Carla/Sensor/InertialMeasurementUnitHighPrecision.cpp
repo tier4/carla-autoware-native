@@ -461,14 +461,22 @@ void AInertialMeasurementUnitHighPrecision::StartRos2PacingOnce()
 
 void AInertialMeasurementUnitHighPrecision::StopRos2Pacing()
 {
-  // Drops what is not published yet; the pacer thread is joined.
+  // Drops what is not published yet; the pacer thread is joined, so no
+  // stamp of this sensor goes out after this point.
+  std::size_t Dropped = Ros2Batch.size();
   if (Ros2Pacer)
   {
-    Ros2Pacer->Stop();
+    Dropped += Ros2Pacer->Stop();
     Ros2Pacer.reset();
   }
   Ros2Batch.clear();
   Ros2BatchLags.clear();
+#if defined(WITH_ROS2)
+  // Wall stamp mode: counted in the stamp clock records (no effect otherwise).
+  carla::ros2::ROS2::GetInstance()->NotePendingDropped(Dropped);
+#else
+  (void)Dropped;
+#endif
 }
 
 void AInertialMeasurementUnitHighPrecision::SubmitRos2Batch()

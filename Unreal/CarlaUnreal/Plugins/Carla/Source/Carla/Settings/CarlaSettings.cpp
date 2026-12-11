@@ -22,6 +22,15 @@
 #include "Math/UnrealMathUtility.h"
 #include <util/ue-header-guard-end.h>
 
+#if defined(WITH_ROS2)
+#include <util/disable-ue4-macros.h>
+#include <carla/ros2/StampClock.h>
+#include <util/enable-ue4-macros.h>
+#endif
+
+#include <string>
+#include <vector>
+
 
 // INI file sections.
 #define S_CARLA_SERVER          TEXT("CARLA/Server")
@@ -216,6 +225,48 @@ void UCarlaSettings::LoadSettings()
     if (FParse::Value(FCommandLine::Get(), TEXT("-ros2-imu-pacing="), PacingValue))
     {
       ROS2ImuPacing = PacingValue;
+    }
+    // -ros2-stamp-clock=sim|wall and its tuning switches. Every switch with
+    // this prefix is collected (an unknown one is an error, not silently
+    // ignored) and validated here; FCarlaEngine stops at start if
+    // ROS2StampClockError is set.
+    {
+      ROS2StampClockArgs.Reset();
+      std::vector<std::string> StampArgs;
+      const TCHAR *Stream = FCommandLine::Get();
+      FString Token;
+      while (FParse::Token(Stream, Token, false))
+      {
+        if (Token.StartsWith(TEXT("-ros2-stamp-"), ESearchCase::CaseSensitive))
+        {
+          ROS2StampClockArgs.Add(Token);
+          StampArgs.emplace_back(TCHAR_TO_UTF8(*Token));
+        }
+      }
+      ROS2StampClockError.Reset();
+#if defined(WITH_ROS2)
+      std::string StampError;
+      if (!carla::ros2::ParseStampClockArgs(StampArgs, &StampError, nullptr))
+      {
+        ROS2StampClockError = UTF8_TO_TCHAR(StampError.c_str());
+      }
+#else
+      // Without ROS 2 there are no stamps to map: only sim mode exists. Any
+      // other -ros2-stamp-clock value (wall, a typo, another case such as
+      // SIM) or the switch without a value is refused, as the parser of the
+      // ROS 2 build does. FString's == ignores case: compare case sensitively.
+      for (const FString &Arg : ROS2StampClockArgs)
+      {
+        const bool bClockSwitch =
+            Arg.Equals(TEXT("-ros2-stamp-clock"), ESearchCase::CaseSensitive) ||
+            Arg.StartsWith(TEXT("-ros2-stamp-clock="), ESearchCase::CaseSensitive);
+        if (bClockSwitch && !Arg.Equals(TEXT("-ros2-stamp-clock=sim"), ESearchCase::CaseSensitive))
+        {
+          ROS2StampClockError = Arg + TEXT(": only sim is available in a build without ROS 2");
+          break;
+        }
+      }
+#endif
     }
     FString EllipsoidValue;
     if (FParse::Value(FCommandLine::Get(), TEXT("-autoware-ellipsoid="), EllipsoidValue))

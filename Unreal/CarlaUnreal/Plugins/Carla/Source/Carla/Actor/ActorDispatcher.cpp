@@ -86,6 +86,27 @@ void UActorDispatcher::Bind(ACarlaActorFactory &ActorFactory)
   }
 }
 
+// Wall stamp mode (-ros2-stamp-clock=wall): cameras publish asynchronously
+// (after their render readback) and have no defined sample time in the stamp
+// map, so they are refused when created, also when replayed from a recording.
+// RefuseAsyncOutput raises the fatal error that stops the server. Wall mode
+// always has the native ROS 2 runtime (the engine refuses it otherwise).
+static bool UActorDispatcher_RefusedInWallStampMode(const FActorDescription &Description)
+{
+#ifdef WITH_ROS2
+  if (Description.Id.StartsWith(TEXT("sensor.camera."), ESearchCase::CaseSensitive) &&
+      carla::ros2::ROS2::GetInstance()->RefuseAsyncOutput(TCHAR_TO_UTF8(*Description.Id)))
+  {
+    UE_LOG(LogCarla, Error, TEXT("'%s' refused: cameras are not supported with -ros2-stamp-clock=wall"),
+        *Description.Id);
+    return true;
+  }
+#else
+  (void)Description;
+#endif
+  return false;
+}
+
 TPair<EActorSpawnResultStatus, FCarlaActor*> UActorDispatcher::SpawnActor(
     const FTransform &Transform,
     FActorDescription Description,
@@ -122,6 +143,10 @@ TPair<EActorSpawnResultStatus, FCarlaActor*> UActorDispatcher::SpawnActor(
     }
   }
   #endif
+  if (UActorDispatcher_RefusedInWallStampMode(Description))
+  {
+    return MakeTuple(EActorSpawnResultStatus::InvalidDescription, nullptr);
+  }
 
   const FActorAttribute *SteeringMapAttr =
       Description.Variations.Find(TEXT("ros2_autoware_steering_map"));
@@ -184,6 +209,11 @@ AActor* UActorDispatcher::ReSpawnActor(
   if (Class == nullptr)
   {
     UE_LOG(LogCarla, Error, TEXT("Invalid ActorDescription '%s' (UId=%d)"), *Description.Id, Description.UId);
+    return nullptr;
+  }
+
+  if (UActorDispatcher_RefusedInWallStampMode(Description))
+  {
     return nullptr;
   }
 

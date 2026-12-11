@@ -5,6 +5,7 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "carla/ros2/publishers/AutowareGNSSPublisher.h"
+#include "carla/ros2/publishers/PublishTally.h"
 
 #include "carla/Logging.h"
 #include "carla/ros2/middleware/QosProfile.h"
@@ -75,10 +76,13 @@ bool AutowareGNSSPublisher::Write(
 }
 
 bool AutowareGNSSPublisher::Publish() {
-  bool ok = true;
-  ok &= _impl->pose.Publish();
-  ok &= _impl->pose_with_covariance.Publish();
-  return ok;
+  // `pose` is a bare geometry_msgs/Pose (no stamp); only
+  // `pose_with_covariance` carries the stamp in its header.
+  PublishTally tally;
+  tally.Add(_impl->pose.Publish(), false);
+  tally.Add(_impl->pose_with_covariance.Publish(), true);
+  _any_sent = tally.any_stamped;
+  return tally.all;
 }
 
 }  // namespace ros2

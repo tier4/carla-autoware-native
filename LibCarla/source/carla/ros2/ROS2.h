@@ -58,6 +58,7 @@ class CarlaClockPublisher;
 class CarlaTransformPublisher;
 class BasicSubscriber;
 class BasicPublisher;
+class StampClockRuntime;
 
 class ROS2 {
 public:
@@ -81,7 +82,27 @@ public:
   void Shutdown();
   bool IsEnabled() { return _enabled; }
   void SetFrame(uint64_t frame);
+  /// Sim mode (default): sets the frame stamp from the simulation time in
+  /// seconds and publishes /clock with it.
   void SetTimestamp(double timestamp);
+  /// Wall mode (-ros2-stamp-clock=wall): sets the frame stamp to P(s_k)
+  /// (int64 ns, from StampClockRuntime::OnTick) and publishes /clock with it.
+  /// Every frame-synchronous output of the frame carries this stamp.
+  void SetTimestampNs(int64_t stamp_ns);
+  /// Wall mode: the run's StampClock. IMU samples are then stamped with
+  /// P(s_k - lag) through it, and asynchronous outputs (cameras) are refused.
+  /// nullptr (the default) keeps the simulation-time stamps unchanged.
+  void SetStampClock(std::shared_ptr<StampClockRuntime> stamp_clock);
+  /// Wall mode: refuses an asynchronous output (cameras), which has no
+  /// defined sample time in the stamp map: raises a fatal error on the
+  /// StampClock and returns true. Sim mode: returns false.
+  bool RefuseAsyncOutput(const char *what) const;
+  /// Wall mode: counts outputs that were prepared but dropped when their
+  /// output stopped (e.g. the paced IMU queue of a destroyed sensor).
+  void NotePendingDropped(uint64_t count) const;
+  /// Stops every ROS 2 output at once (IsEnabled() turns false) without
+  /// tearing the publishers down; for a run that has failed.
+  void DisableOutputs() { _enabled = false; }
 
   // Global TF gate (tier4 port): when false, no sensor broadcasts its
   // transform on /tf. Complements the per-sensor publish_tf flag set at
@@ -311,6 +332,27 @@ private:
 
   // Takes _mutex.
   Stamp GetStamp() const;
+  // Stores the frame stamp and publishes /clock with it. True if /clock was
+  // actually sent.
+  bool SetFrameStamp(const Stamp &stamp);
+  // Wall mode: when a frame-synchronous output (stamped with the frame stamp)
+  // was sent, records the frame stamp as sent (once per frame). No-op in sim
+  // mode or when nothing was sent.
+  void NoteFrameOutputSent(bool sent) const;
+  // Takes _mutex. nullptr in sim mode.
+  std::shared_ptr<StampClockRuntime> GetStampClock() const;
+  // Stamp of one IMU sample time_offset_seconds before the frame stamp. Sim
+  // mode: the double path (clamped at 0), as before; stamp_clock is null.
+  // Wall mode: P(s_k - lag) in int64 ns (also in stamp_ns); the caller calls
+  // stamp_clock->NotePublished(stamp_ns) once the sample was sent. False if
+  // the sample must not be output (wall mode: before the lower bound of a new
+  // episode, or the run failed).
+  bool ResolveImuStamp(
+      double time_offset_seconds,
+      carla::streaming::detail::stream_id_type stream_id,
+      Stamp &stamp,
+      std::shared_ptr<StampClockRuntime> &stamp_clock,
+      int64_t &stamp_ns) const;
 
   // The helpers below up to ResolveAutoStreamSuffix expect _mutex to be held
   // by the caller, except the GetOrCreate* factories and PublishTransform,
@@ -344,8 +386,8 @@ private:
   std::shared_ptr<CarlaTransformPublisher> GetOrCreateTransformPublisherLocked(void *actor);
 
   // Broadcasts the sensor transform on /tf. Resolves the publisher and frame
-  // names under the lock, then writes outside it.
-  void PublishTransform(
+  // names under the lock, then writes outside it. True if it was sent.
+  bool PublishTransform(
       void *actor, const Stamp &stamp, const carla::geom::Transform &sensor_transform);
 
   // Camera-side counterpart of GetOrCreateSensor for publishers that inherit
@@ -376,6 +418,10 @@ private:
   std::atomic<bool> _publish_tf{true};
   std::atomic<uint64_t> _frame{0};
   Stamp _stamp;
+  // Wall mode only (see SetStampClock); guarded by _mutex.
+  std::shared_ptr<StampClockRuntime> _stamp_clock;
+  // True while _stamp_clock is set (lets the sim path skip the lock).
+  std::atomic<bool> _wall_stamps{false};
 
   std::unordered_map<void *, ActorRegistration> _registrations;
   // Exact-topic overrides; empty string means "no override".
