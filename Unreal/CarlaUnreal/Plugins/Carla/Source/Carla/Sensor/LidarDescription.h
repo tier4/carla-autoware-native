@@ -177,7 +177,7 @@ struct CARLA_API FLidarDescription
   /// Empty → C++ UDP branch lookup fails cleanly and UDP is disabled.
   FString RglLidarModelName;
 
-  /// Toggle for UDP publishing. Combined with non-empty UdpDestIp.
+  /// Toggle for UDP publishing. Needs a non-empty UdpDestIp and a valid UdpDestPort.
   bool UdpEnabled = false;
 
   /// Source IP address for UDP packets (default "0.0.0.0").
