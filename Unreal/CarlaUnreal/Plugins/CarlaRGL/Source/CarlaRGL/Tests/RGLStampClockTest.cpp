@@ -189,25 +189,31 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSpanFollowsTheRayCountTest, "CarlaRGL.StampClo
     EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSpanFollowsTheRayCountTest::RunTest(const FString& Parameters)
 {
-    // The nominal configurations give the table of the packet times (min/max of d + f).
+    // The nominal configurations give the table of the packet times (min/max of d + f). Packet k is at
+    // d_k = floor((FirstNum + k * SpacingNum) / Den) (UDP extension PacketTimeLayout); f is unchanged.
+    // 128 dual: 1800 packets, FirstNum 0, SpacingNum 1e8, Den 1800: max d = floor(1799e8 / 1800) = 99,944,444.
     const RGLUdpStamp::FSpan A = *RGLUdpStamp::SpanFor(Timing128Dual(), kRays128);
     TestEqual(TEXT("128 dual: min d"), static_cast<int64>(A.MinD), static_cast<int64>(0));
     TestEqual(TEXT("128 dual: min d+f"), static_cast<int64>(A.MinDF), static_cast<int64>(45'724));
-    TestEqual(TEXT("128 dual: max d+f"), static_cast<int64>(A.MaxDF), static_cast<int64>(100'040'126));
+    TestEqual(TEXT("128 dual: max d+f"), static_cast<int64>(A.MaxDF), static_cast<int64>(100'039'326));  // 99,944,444 + 94,882
+    // 128 single: 900 packets, FirstNum 1e8, SpacingNum 2e8, Den 1800: min d = floor(1e8 / 1800) = 55,555,
+    // max d = floor((1e8 + 899 * 2e8) / 1800) = floor(1799e8 / 1800) = 99,944,444.
     const RGLUdpStamp::FSpan B = *RGLUdpStamp::SpanFor(*RGLUdpStamp::FindTiming("HesaiPandar128E4X", false), kRays128);
-    TestEqual(TEXT("128 single: min d"), static_cast<int64>(B.MinD), static_cast<int64>(55'556));
-    TestEqual(TEXT("128 single: min d+f"), static_cast<int64>(B.MinDF), static_cast<int64>(45'724));
-    TestEqual(TEXT("128 single: max d+f"), static_cast<int64>(B.MaxDF), static_cast<int64>(100'040'126));
+    TestEqual(TEXT("128 single: min d"), static_cast<int64>(B.MinD), static_cast<int64>(55'555));
+    TestEqual(TEXT("128 single: min d+f"), static_cast<int64>(B.MinDF), static_cast<int64>(45'723));  // 55,555 - 9,832
+    TestEqual(TEXT("128 single: max d+f"), static_cast<int64>(B.MaxDF), static_cast<int64>(100'039'326));
+    // Second model (Den 1, unchanged): dual 899 * 111,110 + 165,075 = 100,052,965; single 449 * 222,220 + 220,630.
     const RGLUdpStamp::FSpan C = *RGLUdpStamp::SpanFor(*RGLUdpStamp::FindTiming("HesaiQT128C2X", true), 96 * 900);
     TestEqual(TEXT("second model dual: max d+f"), static_cast<int64>(C.MaxDF), static_cast<int64>(100'052'965));
     const RGLUdpStamp::FSpan D = *RGLUdpStamp::SpanFor(*RGLUdpStamp::FindTiming("HesaiQT128C2X", false), 96 * 900);
     TestEqual(TEXT("second model single: max d+f"), static_cast<int64>(D.MaxDF), static_cast<int64>(99'997'410));
+    // High resolution dual: 3600 packets, SpacingNum 1e8, Den 3600: max d = floor(3599e8 / 3600) = 99,972,222.
     const RGLUdpStamp::FSpan E =
         *RGLUdpStamp::SpanFor(*RGLUdpStamp::FindTiming("HesaiPandar128E4XHighRes", true), 96 * 3600);
-    TestEqual(TEXT("high resolution dual: max d+f"), static_cast<int64>(E.MaxDF), static_cast<int64>(100'040'126));
+    TestEqual(TEXT("high resolution dual: max d+f"), static_cast<int64>(E.MaxDF), static_cast<int64>(100'039'326));  // + 67,104
     // Half the rays (e.g. twice the azimuth step): half the packets, the span ends about 50 ms earlier.
     const RGLUdpStamp::FSpan H = *RGLUdpStamp::SpanFor(Timing128Dual(), kRays128 / 2);
-    TestEqual(TEXT("900 packets: max d+f"), static_cast<int64>(H.MaxDF), static_cast<int64>(899 * 55'556 + 94'882));
+    TestEqual(TEXT("900 packets: max d+f"), static_cast<int64>(H.MaxDF), static_cast<int64>(50'039'326));  // floor(899e8 / 1800) = 49,944,444, + 94,882
     TestFalse(TEXT("no rays: no span"), RGLUdpStamp::SpanFor(Timing128Dual(), 0).has_value());
     return true;
 }
@@ -723,11 +729,13 @@ static int64_t ExpectedMaxDF(int64_t Rays, bool bDual)
 {
     if (bDual)
     {
-        const int64_t Packets = (Rays * 2 + 255) / 256;   // one firing per packet
-        return (Packets - 1) * 55'556 + 94'882;
+        // One firing per packet: d_k = floor(k * 1e8 / 1800).
+        const int64_t Packets = (Rays * 2 + 255) / 256;
+        return RGLUdpStamp::FloorDiv((Packets - 1) * 100'000'000, 1800) + 94'882;
     }
-    const int64_t Packets = (Rays + 255) / 256;           // two firings per packet
-    return 55'556 + (Packets - 1) * 111'112 + 94'882;
+    // Two firings per packet: d_k = floor((1e8 + k * 2e8) / 1800).
+    const int64_t Packets = (Rays + 255) / 256;
+    return RGLUdpStamp::FloorDiv(100'000'000 + (Packets - 1) * 200'000'000, 1800) + 94'882;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTwoSensorsShareTheFrameTest, "CarlaRGL.StampClock.TwoSensorsShareTheFrame",
