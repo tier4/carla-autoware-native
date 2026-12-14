@@ -937,6 +937,11 @@ void FRGLSceneManager::UpdateStep(UWorld* World, double SimulationTime)
     const double SceneTime = (SimulationTime >= 0.0) ? SimulationTime : World->GetTimeSeconds();
     const uint64 TimeNs = static_cast<uint64>(SceneTime * 1e9);
     RGL_CHECK(rgl_scene_set_time(Scene, TimeNs));
+    // The base time of this frame's UDP packets (the wall stamp mode adds one offset per capture to it): every graph
+    // run of the frame comes after this call, which waits for the previous runs, and before the next frame's.
+    SceneTimeNs = TimeNs;
+    SceneTimeFrame = GFrameCounter;
+    bSceneTimeSet = true;
 
     // Update only dynamic entity transforms (static entities skip after first set)
     UpdateTransforms();
@@ -5547,6 +5552,10 @@ void FRGLSceneManager::SyncSkeletalNow_ForTest(UWorld* World, double SimTime)
 {
     CurrentSimTime = SimTime;
     if (SkeletalEnabled()) SyncSkeletalComponents(World); else if (SkeletalEntityMap.Num() > 0) TeardownSkeletal();
+}
+void FRGLSceneManager::AllowUpdateThisFrame_ForTest()
+{
+    LastUpdateFrame = GFrameCounter - 1;
 }
 void FRGLSceneManager::UpdateSkeletalPosesNow_ForTest(double SimTime)
 {

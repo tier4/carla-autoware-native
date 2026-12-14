@@ -8,10 +8,12 @@
 #include "RGLSceneManager.h"
 #include "RGLCoordinateUtils.h"
 #include "RGLUdpExtensionShim.h"
+#include "RGLDynLoader.h"
 
 #include <util/disable-ue4-macros.h>
 #include <rgl/api/core.h>
 #include <rgl/api/extensions/ros2.h>
+#include "RGLUdpStamp.h"
 #include <util/enable-ue4-macros.h>
 
 #include <util/ue-header-guard-begin.h>
@@ -23,6 +25,7 @@
 #include "Misc/Paths.h"
 #include <util/ue-header-guard-end.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -134,6 +137,52 @@ static bool IsReturnModeSupportedForModel(const FString& Model, const FString& M
     return Set && Set->Contains(Effective);
 }
 
+// Return modes accepted by FLidarDescription::ReturnMode (lower-case).
+static const TMap<FString, rgl_return_mode_t> GReturnModeMap = {
+    {TEXT("first"), RGL_RETURN_FIRST},
+    {TEXT("second"), RGL_RETURN_SECOND},
+    {TEXT("last"), RGL_RETURN_LAST},
+    {TEXT("strongest"), RGL_RETURN_STRONGEST},
+    {TEXT("first_last"), RGL_RETURN_FIRST_LAST},
+    {TEXT("first_strongest"), RGL_RETURN_FIRST_STRONGEST},
+    {TEXT("first_second"), RGL_RETURN_FIRST_SECOND},
+    {TEXT("last_strongest"), RGL_RETURN_LAST_STRONGEST},
+    {TEXT("strongest_second_strongest"), RGL_RETURN_STRONGEST_SECOND_STRONGEST},
+};
+
+static bool RglHasBeamDivergence(const FLidarDescription& Desc)
+{
+    return FMath::DegreesToRadians(Desc.BeamDivergenceH) > 0.0f && FMath::DegreesToRadians(Desc.BeamDivergenceV) > 0.0f;
+}
+
+/// The return mode the raytrace node runs with: the one CreateSession configures (an empty or unknown name leaves
+/// RGL's default, first; a dual mode without beam divergence falls back to single with its first return type).
+/// bOutConfigure: whether CreateSession configures it; bOutFellBack: whether the dual mode fell back.
+static rgl_return_mode_t RglEffectiveReturnMode(const FLidarDescription& Desc, bool* bOutConfigure = nullptr,
+                                                bool* bOutFellBack = nullptr)
+{
+    if (bOutConfigure) *bOutConfigure = false;
+    if (bOutFellBack) *bOutFellBack = false;
+    const rgl_return_mode_t* Found = Desc.ReturnMode.IsEmpty() ? nullptr : GReturnModeMap.Find(Desc.ReturnMode.ToLower());
+    if (!Found)
+    {
+        return RGL_RETURN_FIRST;
+    }
+    if (bOutConfigure) *bOutConfigure = true;
+    rgl_return_mode_t Mode = *Found;
+    const bool bIsDual = (static_cast<int32>(Mode) >> 24) == 2;
+    if (bIsDual && !RglHasBeamDivergence(Desc))
+    {
+        // Extract first return type and fall back to single
+        const rgl_return_type_t FirstType = static_cast<rgl_return_type_t>(static_cast<int32>(Mode) & 0xFF);
+        Mode = static_cast<rgl_return_mode_t>((1 << 24) | static_cast<int32>(FirstType));
+        if (bOutFellBack) *bOutFellBack = true;
+    }
+    return Mode;
+}
+
+static bool RglIsDualReturn(rgl_return_mode_t Mode) { return (static_cast<int32>(Mode) >> 24) == 2; }
+
 static bool IsVelodyneModel(rgl_lidar_model_t M)
 {
     return M == RGL_VELODYNE_VLP16
@@ -244,6 +293,174 @@ static bool RglWriteHitDump(const FRGLSession* Session, const FTransform& Sensor
     OutPath = FPaths::Combine(Dir, FString::Printf(TEXT("0x%llx_%020llu.bin"),
         static_cast<unsigned long long>(reinterpret_cast<UPTRINT>(Session)), static_cast<unsigned long long>(Frame)));
     return FFileHelper::SaveArrayToFile(Bytes, *OutPath);
+}
+
+// ============================================================================
+// Wall stamp mode of the UDP packets (-ros2-stamp-clock=wall; see RGLUdpStamp.h)
+// ============================================================================
+
+FRGLBackendImpl::~FRGLBackendImpl()
+{
+    // Record the captures still in flight (the library is still loaded: the module unregisters the backend before
+    // unloading it); then the run's StampClock must not call back into a destroyed backend.
+    if (StampClock)
+    {
+        FlushUdpCaptures();
+        StampClock->SetFinishHook(nullptr);
+    }
+    RGLDynLoader::RemoveBeforeSyncAll(this);
+}
+
+void FRGLBackendImpl::SetStampClock(carla::ros2::StampClockRuntime* InClock, uint32 InEpisode)
+{
+    StampClockEpisode = InEpisode;
+    if (InClock == StampClock)
+    {
+        return;
+    }
+    if (StampClock)
+    {
+        FlushUdpCaptures();
+        StampClock->SetFinishHook(nullptr);
+        RGLDynLoader::RemoveBeforeSyncAll(this);
+    }
+    StampClock = InClock;
+    if (StampClock)
+    {
+        // At the run's end (final), or when the StampClock goes away: settle the captures still in flight (the
+        // last graph runs of the run), then stop using it.
+        StampClock->SetFinishHook([this]() {
+            FlushUdpCaptures();
+            StampClock = nullptr;
+            RGLDynLoader::RemoveBeforeSyncAll(this);
+        });
+        // Before any call that synchronizes all graphs (it would report a UDP node's error there and clear it, in
+        // whatever world it is made): settle every capture in flight first. The one place for all of them.
+        RGLDynLoader::AddBeforeSyncAll(this, [this]() { FlushUdpCaptures(); });
+    }
+}
+
+bool FRGLBackendImpl::RefuseWallUdp(const FLidarDescription& Desc)
+{
+    RGLUdpStamp::FWallUdpRequest Q;
+    int32_t UdpAvailable = 0;
+    Q.bExtensionAvailable = rgl_get_extension_info(RGL_EXTENSION_UDP, &UdpAvailable) == RGL_SUCCESS && UdpAvailable;
+    Q.bOffsetApiAvailable = RGLDynLoader::IsUdpTimeOffsetAvailable();
+    Q.bSequenceApiAvailable = RGLDynLoader::IsUdpSequenceRangeAvailable();
+    Q.Model = std::string(TCHAR_TO_UTF8(*Desc.RglLidarModelName));
+    Q.ReturnModeLower = std::string(TCHAR_TO_UTF8(*Desc.ReturnMode.ToLower()));
+    Q.bDualEffective = RglIsDualReturn(RglEffectiveReturnMode(Desc));
+    Q.Port = Desc.UdpDestPort;
+    Q.bFov360 = FMath::Abs(Desc.HorizontalFov - 360.0f) <= 0.01f;
+    Q.bReturnModeSupported = GLidarModelMap.Contains(Desc.RglLidarModelName) &&
+                             IsReturnModeSupportedForModel(Desc.RglLidarModelName, Desc.ReturnMode);
+    Q.bDestinationInUse = UdpWallNames.count(
+        RGLUdpStamp::LidarName(std::string(TCHAR_TO_UTF8(*Desc.UdpDestIp)), Desc.UdpDestPort)) != 0;
+    const std::string Why = RGLUdpStamp::CheckWallSupport(Q);
+    if (Why.empty())
+    {
+        return false;
+    }
+    UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: UDP output %s:%d refused in wall stamp mode: %s"),
+        *Desc.UdpDestIp, Desc.UdpDestPort, *FString(UTF8_TO_TCHAR(Why.c_str())));
+    StampClock->RaiseFatal(Why);
+    return true;
+}
+
+void FRGLBackendImpl::SetUpWallUdp(FRGLSession* Session, const FLidarDescription& Desc)
+{
+    // The return count of the mode the raytrace node actually runs with (a dual mode may fall back to single).
+    const bool bDual = RglIsDualReturn(RglEffectiveReturnMode(Desc));
+    const std::string Mode = bDual ? "dual" : "single";
+    const std::optional<RGLUdpStamp::FPacketTiming> Timing = RGLUdpStamp::FindTiming(
+        std::string(TCHAR_TO_UTF8(*Desc.RglLidarModelName)), bDual);
+    if (!Timing)
+    {
+        return;   // RefuseWallUdp refused it before the node was created
+    }
+    Session->bUdpWallStamp = true;
+    Session->UdpStampLidar = RGLUdpStamp::LidarName(std::string(TCHAR_TO_UTF8(*Desc.UdpDestIp)), Desc.UdpDestPort);
+    Session->UdpTiming = *Timing;
+    UdpWallNames[Session->UdpStampLidar] = Session;
+    RglBackendEmitLine(FString::Printf(
+        TEXT("rgl_udp_stamp mode=wall lidar=%s model=%s returns=%s points_per_packet=%lld first_d_ns=%lld "
+             "step_ns=%lld min_f_ns=%lld max_f_ns=%lld"),
+        *FString(UTF8_TO_TCHAR(Session->UdpStampLidar.c_str())), *Desc.RglLidarModelName,
+        *FString(UTF8_TO_TCHAR(Mode.c_str())),
+        static_cast<long long>(Timing->PointsPerPacket), static_cast<long long>(Timing->FirstD),
+        static_cast<long long>(Timing->Step), static_cast<long long>(Timing->MinF),
+        static_cast<long long>(Timing->MaxF)));
+}
+
+void FRGLBackendImpl::SettleUdpCapture(FRGLSession* Session)
+{
+    if (!Session->bUdpPending)
+    {
+        return;
+    }
+    Session->bUdpPending = false;
+    RGLUdpStamp::FCapture Capture = Session->UdpPending;
+    if (!StampClock)
+    {
+        return;   // the run's records are closed
+    }
+    // Waits for this session's UDP node (it sends every packet inside its execution) and reports its error, if
+    // any. Asked before anything else synchronizes the graphs of the next frame (rgl_scene_set_time), which would
+    // report the error elsewhere.
+    int32_t Count = 0;
+    const rgl_status_t Status = Session->UdpPublishNode
+        ? rgl_graph_get_result_size(Session->UdpPublishNode, RGL_FIELD_DISTANCE_F32, &Count, nullptr)
+        : RGL_INVALID_STATE;
+    // Once the UDP node finished, its packets are out: RGLUdpStamp::Settle marks the capture sent (the next episode
+    // starts after its latest point) before it tries to name the packets. The sequence range query waits for the
+    // rest of this session's graph, which the next frame's calls would wait for anyway; an error of another node of
+    // the graph surfaces there, and the capture then gets no line (counted failed) but stays marked sent.
+    std::string RglError;
+    auto LastError = [&RglError]() {
+        const char* Err = nullptr;
+        rgl_get_last_error_string(&Err);
+        RglError = Err ? Err : "unknown";
+    };
+    std::optional<RGLUdpStamp::FSequenceReport> Report;
+    const bool bSent = Status == RGL_SUCCESS;
+    if (bSent)
+    {
+        RGLUdpStamp::FSequenceReport R;
+        if (rgl_node_points_udp_publish_get_sequence_range(Session->UdpPublishNode, &R.CaptureId, &R.First, &R.Count) ==
+            RGL_SUCCESS)
+        {
+            Report = R;
+        }
+        else
+        {
+            LastError();
+        }
+    }
+    else
+    {
+        LastError();
+    }
+    const std::string Why = RGLUdpStamp::Settle(*StampClock, Capture, bSent, Report);
+    if (Why.empty())
+    {
+        TraceUdp("commit", static_cast<int64_t>(Capture.Record.capture_id), 0);
+        return;
+    }
+    UE_LOG(LogTemp, Error, TEXT("RGLBackendImpl: UDP capture %llu of %s failed: %s%s%s"),
+        static_cast<unsigned long long>(Capture.Record.capture_id),
+        *FString(UTF8_TO_TCHAR(Capture.Record.lidar.c_str())), *FString(UTF8_TO_TCHAR(Why.c_str())),
+        RglError.empty() ? TEXT("") : TEXT(": "), *FString(UTF8_TO_TCHAR(RglError.c_str())));
+    TraceUdp("fail", static_cast<int64_t>(Capture.Record.capture_id), 0);
+}
+
+void FRGLBackendImpl::FlushUdpCaptures()
+{
+    const std::vector<FRGLSession*> Pending = std::move(UdpPendingSessions);
+    UdpPendingSessions.clear();
+    for (FRGLSession* Session : Pending)
+    {
+        SettleUdpCapture(Session);
+    }
 }
 
 // ============================================================================
@@ -402,8 +619,15 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // (Optional) UDP Raw Packet publishing branch — AWSIM LidarUdpPublisher port
     // ============================================================================
     const bool bUdpRequested = Desc.UdpEnabled && !Desc.UdpDestIp.IsEmpty();
+    // Wall stamp mode: everything the packets need is checked first; anything missing is fatal for the run
+    // (instead of the warnings below that disable the UDP output).
+    const bool bUdpWall = bUdpRequested && StampClock != nullptr;
 
-    if (bUdpRequested)
+    if (bUdpWall && RefuseWallUdp(Desc))
+    {
+        // Logged and fatal; no UDP node.
+    }
+    else if (bUdpRequested)
     {
         // 1. Extension availability (graceful fallback when missing in .so).
         int32_t UdpAvailable = 0;
@@ -520,6 +744,11 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                         TEXT("RGLBackendImpl: rgl_node_points_udp_publish failed: %s"),
                         Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown"));
                     Session->UdpPublishNode = nullptr;
+                    if (bUdpWall)
+                    {
+                        StampClock->RaiseFatal("rgl_node_points_udp_publish failed in -ros2-stamp-clock=wall: " +
+                                               std::string(Err ? Err : "unknown"));
+                    }
                 }
                 else
                 {
@@ -527,6 +756,10 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
                     UE_LOG(LogTemp, Log,
                         TEXT("RGLBackendImpl: UDP publish enabled: model=%s dest=%s:%d opts=0x%08X"),
                         *M, *Desc.UdpDestIp, Desc.UdpDestPort, UdpOptions);
+                    if (bUdpWall)
+                    {
+                        SetUpWallUdp(Session, Desc);
+                    }
                 }
             }
         }
@@ -581,35 +814,16 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
             TEXT("RGL: beam_divergence_h and beam_divergence_v must both be >0 or both be 0. Ignoring beam divergence."));
     }
 
-    // --- Return mode (configure existing RaytraceNode) ---
-    static const TMap<FString, rgl_return_mode_t> ReturnModeMap = {
-        {TEXT("first"), RGL_RETURN_FIRST},
-        {TEXT("second"), RGL_RETURN_SECOND},
-        {TEXT("last"), RGL_RETURN_LAST},
-        {TEXT("strongest"), RGL_RETURN_STRONGEST},
-        {TEXT("first_last"), RGL_RETURN_FIRST_LAST},
-        {TEXT("first_strongest"), RGL_RETURN_FIRST_STRONGEST},
-        {TEXT("first_second"), RGL_RETURN_FIRST_SECOND},
-        {TEXT("last_strongest"), RGL_RETURN_LAST_STRONGEST},
-        {TEXT("strongest_second_strongest"), RGL_RETURN_STRONGEST_SECOND_STRONGEST},
-    };
-
+    // --- Return mode (configure existing RaytraceNode; the wall stamp mode's packet count uses the same decision) ---
     if (!Desc.ReturnMode.IsEmpty())
     {
-        const FString ModeLower = Desc.ReturnMode.ToLower();
-        const rgl_return_mode_t* FoundMode = ReturnModeMap.Find(ModeLower);
-        if (FoundMode)
+        bool bConfigure = false;
+        bool bFellBack = false;
+        const rgl_return_mode_t Mode = RglEffectiveReturnMode(Desc, &bConfigure, &bFellBack);
+        if (bConfigure)
         {
-            rgl_return_mode_t Mode = *FoundMode;
-            // Dual mode requires beam divergence > 0
-            const bool bIsDual = (static_cast<int32>(Mode) >> 24) == 2;
-            if (bIsDual && !(HDiv > 0.0f && VDiv > 0.0f))
+            if (bFellBack)
             {
-                // Extract first return type and fall back to single
-                const rgl_return_type_t FirstType = static_cast<rgl_return_type_t>(
-                    static_cast<int32>(Mode) & 0xFF);
-                Mode = static_cast<rgl_return_mode_t>(
-                    (1 << 24) | static_cast<int32>(FirstType));
                 UE_LOG(LogTemp, Warning,
                     TEXT("RGL: Dual return mode '%s' requires beam_divergence > 0. "
                          "Falling back to single return."), *Desc.ReturnMode);
@@ -705,6 +919,19 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
     }
 
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
+
+    // Wall stamp mode: settle this session's capture in flight before its graph goes, and free its UDP name.
+    SettleUdpCapture(Session);
+    UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
+                             UdpPendingSessions.end());
+    if (Session->bUdpWallStamp)
+    {
+        const auto It = UdpWallNames.find(Session->UdpStampLidar);
+        if (It != UdpWallNames.end() && It->second == Session)
+        {
+            UdpWallNames.erase(It);
+        }
+    }
 
     // Remove this sensor from distance-culling registration so its surrounding
     // geometry can be released. World may already be gone (instance auto-cleaned).
@@ -1103,6 +1330,16 @@ FRGLTickResult FRGLBackendImpl::Tick(
         return Result;
     }
 
+    // 0. Wall stamp mode: settle this session's capture of an earlier run before its node updates below
+    // synchronize its graph (the other sessions' captures are settled before any call that synchronizes all
+    // graphs, e.g. the scene update; see SetStampClock).
+    if (Session->bUdpPending)
+    {
+        SettleUdpCapture(Session);
+        UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
+                                 UdpPendingSessions.end());
+    }
+
     // 1. Update scene geometry (only dynamic entities, frame-cached)
     UWorld* World = Session->World.Get();
     if (World)
@@ -1199,6 +1436,58 @@ FRGLTickResult FRGLBackendImpl::Tick(
     rgl_mat3x4f InvTf = RGLCoord::InverseTransform(SensorWorldTransform);
     RGL_CHECK(rgl_node_points_transform(&Session->ToSensorNode, &InvTf));
 
+    // 4b. Wall stamp mode: the time offset of this capture's UDP packets (RGLUdpStamp.h). Set after the frame's
+    // rgl_scene_set_time (SceneMgr.Update above), before the graph runs; the graph uses only this value.
+    RGLUdpStamp::FCapture UdpCapture;
+    if (Session->bUdpActive && Session->UdpPublishNode && Session->bUdpWallStamp)
+    {
+        uint64 SceneTimeNs = 0;
+        uint64 SceneTimeFrame = 0;
+        const bool bSceneTime = World &&
+            FRGLSceneManager::GetInstance(World).GetSceneTimeNs(SceneTimeNs, SceneTimeFrame) &&
+            SceneTimeFrame == GFrameCounter;
+        // The span and the packet count from the rays this graph actually casts (those of the UDP node).
+        const std::optional<RGLUdpStamp::FSpan> Span =
+            RGLUdpStamp::SpanFor(Session->UdpTiming, static_cast<int64_t>(Session->CachedTotalRays));
+        const int64_t Packets = RGLUdpStamp::PacketsFor(Session->UdpTiming, static_cast<int64_t>(Session->CachedTotalRays));
+        if (!StampClock || !bSceneTime || !Span || Packets <= 0 || Packets > int64_t{0x7fffffff})
+        {
+            return Result;   // no base time of this frame: send nothing rather than unmapped packets
+        }
+        TraceUdp("scene_time", static_cast<int64_t>(SceneTimeNs), static_cast<int64_t>(SceneTimeFrame));
+        UdpCapture = RGLUdpStamp::Prepare(*StampClock, StampClockEpisode, Session->UdpStampLidar,
+                                          static_cast<int64_t>(SceneTimeNs), *Span, static_cast<uint32_t>(Packets));
+        if (!UdpCapture.bSend)
+        {
+            return Result;   // before the lower bound of a new episode (episode_drop): the capture is not sent
+        }
+        const rgl_status_t OffsetStatus = rgl_node_points_udp_publish_set_time_offset(
+            Session->UdpPublishNode, UdpCapture.Record.capture_id, UdpCapture.OffsetNs);
+        if (OffsetStatus != RGL_SUCCESS)
+        {
+            const char* Err = nullptr;
+            rgl_get_last_error_string(&Err);
+            RGLUdpStamp::Fail(*StampClock, UdpCapture);
+            StampClock->RaiseFatal(std::string("rgl_node_points_udp_publish_set_time_offset failed (status ") +
+                                   std::to_string(static_cast<int>(OffsetStatus)) + "): " + (Err ? Err : "unknown"));
+            return Result;
+        }
+        // The capture's UDP sequence numbers are the run's for this destination: set on the node every capture, so
+        // that a revalidated node or a sensor spawned again to the same destination continues the numbering.
+        const rgl_status_t SeqStatus =
+            rgl_node_points_udp_publish_set_next_sequence(Session->UdpPublishNode, UdpCapture.SeqFirst);
+        if (SeqStatus != RGL_SUCCESS)
+        {
+            const char* Err = nullptr;
+            rgl_get_last_error_string(&Err);
+            RGLUdpStamp::Fail(*StampClock, UdpCapture);
+            StampClock->RaiseFatal(std::string("rgl_node_points_udp_publish_set_next_sequence failed (status ") +
+                                   std::to_string(static_cast<int>(SeqStatus)) + "): " + (Err ? Err : "unknown"));
+            return Result;
+        }
+        TraceUdp("offset", static_cast<int64_t>(UdpCapture.Record.k), UdpCapture.OffsetNs);
+    }
+
     // 5. Run RGL graph (GPU raytrace + optional ROS2 publish)
     const double T0 = FPlatformTime::Seconds();
     rgl_status_t RunStatus = rgl_graph_run(Session->RaytraceNode);
@@ -1209,7 +1498,21 @@ FRGLTickResult FRGLBackendImpl::Tick(
         rgl_get_last_error_string(&_err);
         RGLLog::Info("[RGL] rgl_graph_run failed:",
                      _err ? _err : "unknown");
+        if (UdpCapture.bSend && StampClock)
+        {
+            RGLUdpStamp::Fail(*StampClock, UdpCapture);   // the id stays a gap in captures.log
+            TraceUdp("fail", static_cast<int64_t>(UdpCapture.Record.capture_id), 0);
+        }
         return Result;
+    }
+    if (UdpCapture.bSend)
+    {
+        // Started, not yet sent (the run is asynchronous): settled at the next frame, at the session's destruction
+        // or at the run's end.
+        TraceUdp("run", static_cast<int64_t>(UdpCapture.Record.capture_id), 0);
+        Session->UdpPending = UdpCapture;
+        Session->bUdpPending = true;
+        UdpPendingSessions.push_back(Session);
     }
 
     // 6. Collect results only if caller needs them

@@ -154,20 +154,22 @@ namespace ros2 {
       _thread = std::thread([this] { Run(); });
     }
 
-    void Stop() {
+    /// Returns how many waiting tasks were dropped by this call.
+    std::size_t Stop() {
+      std::size_t dropped = 0u;
       {
         std::lock_guard<std::mutex> lock(_mutex);
+        dropped = _queue.size();
+        _queue.clear();
+        _running = false;
         if (!_thread.joinable()) {
-          _running = false;
-          _queue.clear();
-          return;
+          return dropped;
         }
         _stopping = true;
-        _running = false;
-        _queue.clear();
       }
       _cv.notify_all();
       _thread.join();
+      return dropped;
     }
 
     /// `offsets` (seconds from now) must have one entry per task.

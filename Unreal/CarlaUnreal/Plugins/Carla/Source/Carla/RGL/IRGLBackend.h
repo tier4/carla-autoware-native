@@ -4,6 +4,12 @@
 
 class AActor;
 
+namespace carla {
+namespace ros2 {
+  class StampClockRuntime;
+}  // namespace ros2
+}  // namespace carla
+
 using FRGLSessionHandle = void*;
 
 struct FRGLSessionConfig
@@ -36,6 +42,10 @@ public:
     virtual void DestroySession(FRGLSessionHandle Handle) = 0;
     /// Set simulation time (elapsed since episode start) for ROS2 timestamp synchronization.
     virtual void SetSimulationTime(double InSimulationTime) = 0;
+    /// The run's StampClock in wall stamp mode (-ros2-stamp-clock=wall) and the episode number it knows the current
+    /// episode by; nullptr (and 0) in the default sim mode. The sensor passes it before CreateSession and with
+    /// SetSimulationTime every tick; the backend stamps the UDP packets through it (one offset per capture).
+    virtual void SetStampClock(carla::ros2::StampClockRuntime* /*Clock*/, uint32 /*Episode*/) {}
     virtual FRGLTickResult Tick(
         FRGLSessionHandle Handle,
         const FTransform& SensorWorldTransform,

@@ -224,6 +224,15 @@ public:
     /// Check if the scene manager has been initialized.
     bool IsInitialized() const { return bInitialized; }
 
+    /// The scene time (ns) the latest Update gave RGL (rgl_scene_set_time) and the engine frame (GFrameCounter) of
+    /// that Update; false before the first one. The UDP packets of the graph runs that follow are timed from it.
+    bool GetSceneTimeNs(uint64& OutTimeNs, uint64& OutFrame) const
+    {
+        OutTimeNs = SceneTimeNs;
+        OutFrame = SceneTimeFrame;
+        return bSceneTimeSet;
+    }
+
     /// Remove a sensor when its session is destroyed (defined in .cpp; tears skeletal state down when none remain).
     void UnregisterSensor(const void* SensorId);
 
@@ -376,6 +385,8 @@ public:
     // Test seams: bypass the per-frame guard and the wall-clock sync timer; set scene time like Update() does.
     void SyncSkeletalNow_ForTest(UWorld* World, double SimTime);
     void UpdateSkeletalPosesNow_ForTest(double SimTime);
+    /// Lets the next Update() of this frame run (its per-frame guard is reset), as the first sensor of a new frame.
+    void AllowUpdateThisFrame_ForTest();
     int32 GetSkeletalRegisteredCount_ForTest() const { return SkeletalEntityMap.Num(); }
     int32 GetSkeletalLiveEntityCount_ForTest() const;
     int32 GetSkeletalMeshCacheCount_ForTest() const { return SkeletalMeshCache.Num(); }
@@ -797,6 +808,11 @@ private:
 
     /// Frame tracking — skip Update if already done this frame
     uint64 LastUpdateFrame = 0;
+
+    /// The integer scene time of the latest Update's rgl_scene_set_time and its frame (see GetSceneTimeNs).
+    uint64 SceneTimeNs = 0;
+    uint64 SceneTimeFrame = 0;
+    bool bSceneTimeSet = false;
 
     /// Per-sensor culling registration. A static mesh is registered if it falls
     /// within ANY active sensor's sphere (union), so spatially separated sensors

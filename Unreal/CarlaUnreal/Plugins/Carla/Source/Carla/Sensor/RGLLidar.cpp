@@ -22,6 +22,9 @@
 #include <carla/Logging.h>
 #include <carla/geom/Math.h>
 #include <carla/sensor/data/LidarData.h>
+#if defined(WITH_ROS2)
+#include <carla/ros2/StampClockRuntime.h>
+#endif
 #include <util/enable-ue4-macros.h>
 
 #include <cmath>
@@ -151,6 +154,8 @@ void ARGLLidar::PostPhysTick(UWorld* World, ELevelTick TickType, float DeltaSeco
         if (UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(World))
         {
             RGLBackend->SetSimulationTime(Episode->GetElapsedGameTime());
+            // Wall stamp mode: the UDP packets take their time offset from the run's StampClock (nullptr in sim).
+            RGLBackend->SetStampClock(Episode->GetStampClock(), Episode->GetStampClockEpisode());
         }
     }
 
@@ -206,6 +211,28 @@ void ARGLLidar::CreateRGLGraph()
     auto TopicAttr = GetAttribute(TEXT("rgl_lidar_topic_name"));
     if (TopicAttr.has_value()) Config.Ros2Topic = TopicAttr->Value;
 
+#if defined(WITH_ROS2)
+    // The RGL-native ROS 2 point cloud is stamped inside RGL and does not go
+    // through the stamp map; it is not supported in wall mode. Refused here,
+    // where it would be enabled: the session is not created and the fatal
+    // handler stops the server at once.
+    if (!Config.Ros2Topic.IsEmpty())
+    {
+        UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(GetWorld());
+        if (Episode && Episode->GetStampClock())
+        {
+            Episode->GetStampClock()->RaiseFatal(
+                "RGL native ROS 2 point cloud (rgl_lidar_topic_name=" +
+                std::string(TCHAR_TO_UTF8(*Config.Ros2Topic)) +
+                ") is not supported with -ros2-stamp-clock=wall");
+            UE_LOG(LogCarla, Error,
+                TEXT("ARGLLidar: RGL native ROS 2 point cloud '%s' refused in wall stamp mode."),
+                *Config.Ros2Topic);
+            return;
+        }
+    }
+#endif
+
     auto FrameAttr = GetAttribute(TEXT("rgl_lidar_topic_frame_id"));
     Config.Ros2FrameId = FrameAttr.has_value() ? FrameAttr->Value : TEXT("lidar");
 
@@ -224,6 +251,11 @@ void ARGLLidar::CreateRGLGraph()
     auto FmtAttr = GetAttribute(TEXT("rgl_lidar_pointcloud_format"));
     Config.Ros2Format = FmtAttr.has_value() ? FmtAttr->Value : TEXT("PointXYZIRCAEDT");
 
+    // The UDP output is checked against the wall stamp mode when the session creates it.
+    if (UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(GetWorld()))
+    {
+        Backend->SetStampClock(Episode->GetStampClock(), Episode->GetStampClockEpisode());
+    }
     RGLSessionHandle = Backend->CreateSession(Config, GetWorld());
     if (!RGLSessionHandle)
     {

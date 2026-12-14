@@ -206,6 +206,15 @@ public:
       DisplayName = "ROS2 IMU pacing")
   FString ROS2ImuPacing;
 
+  /// The -ros2-stamp-* switches (wall-aligned output stamps), as given
+  /// on the command line. Validated in LoadSettings (ParseStampClockArgs);
+  /// FCarlaEngine builds the StampClock from them. Command line only.
+  TArray<FString> ROS2StampClockArgs;
+
+  /// Non-empty if the -ros2-stamp-* switches are invalid; the server
+  /// then stops at start.
+  FString ROS2StampClockError;
+
   /// tier4: ellipsoid of the Transverse Mercator projection built from an
   /// Autoware map's MGRS georeference (AAutowareGameModeBase). "sphere"
   /// (default) keeps upstream's behaviour; "wgs84" uses the WGS84 ellipsoid,

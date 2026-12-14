@@ -28,7 +28,16 @@
 #include "carla/ros2/publishers/ImuMath.h"
 #include "carla/ros2/publishers/TransformQuaternion.h"
 #endif
+#if PLATFORM_LINUX && defined(WITH_ROS2)
+#include "Carla/Sensor/RawSinkTimeMap.h"
+#endif
 #include <util/enable-ue4-macros.h>
+
+#if PLATFORM_LINUX
+#include "Carla/Sensor/RawSinkExit.h"
+#endif
+
+#include <string>
 
 AAutowareGnssSensor::AAutowareGnssSensor(const FObjectInitializer &ObjectInitializer)
   : Super(ObjectInitializer)
@@ -158,6 +167,9 @@ namespace
       bShutdownHooked = true;
     }
     Libraries.Add(FGnssRawSinkLibrary{Path, Dll, ShutdownAll});
+    // A fatal error exits the process past OnPreExit: it shuts the library
+    // down itself, once every sink destroy is done (RawSinkExit).
+    RawSinkExit::Registry().AddLibrary([ShutdownAll]() { ShutdownAll(); });
   }
 } // namespace
 #endif // PLATFORM_LINUX
@@ -215,6 +227,41 @@ void AAutowareGnssSensor::StartRawSinkOnce()
     return;
   }
 
+#if defined(WITH_ROS2)
+  // Wall stamp mode: the sink must take the run's stamp map (optional export,
+  // looked up in wall mode only). A library without it is refused here,
+  // before its sink is created: the run fails (fatal error).
+  if (carla::ros2::StampClockRuntime *Clock =
+          (Episode != nullptr) ? Episode->GetStampClock() : nullptr)
+  {
+    RawSinkTimeMapFeed = new RawSinkTimeMap::FFeed();
+    std::string Error;
+    if (!RawSinkTimeMapFeed->Start(Clock, std::string(TCHAR_TO_UTF8(*GetName())),
+            "carla_gnss_raw_sink_set_time_map_v1",
+            [this](const char *Export)
+            {
+              return FPlatformProcess::GetDllExport(RawSinkDll, UTF8_TO_TCHAR(Export));
+            },
+            &Error))
+    {
+      UE_LOG(LogCarla, Error,
+          TEXT("%s: raw sink '%s' refused in wall stamp mode: %s"),
+          *GetName(), *RawSinkLibrary, UTF8_TO_TCHAR(Error.c_str()));
+      StopRawSink();
+      return;
+    }
+  }
+#endif
+
+  // Reserved before the sink is created: a fatal error that comes meanwhile
+  // waits for it (and destroys it) before it shuts any library down.
+  RawSinkEntry = RawSinkExit::Registry().Reserve();
+  if (!RawSinkEntry)
+  {
+    // A fatal error is stopping the server: no new sink.
+    StopRawSink();
+    return;
+  }
   RawSinkLogName = new FString(GetName());
   RawSinkMgrsOffset = MgrsDataAsset->MgrsOffsetPosition;
   char ErrorText[512] = {0};
@@ -229,6 +276,38 @@ void AAutowareGnssSensor::StartRawSinkOnce()
     return;
   }
   RegisterGnssRawSinkLibrary(RawSinkLibrary);
+  {
+    // From now on the registry alone destroys the sink (the sensor's stop or
+    // a fatal error, exactly once) and owns the log callback's user data,
+    // freed after the destroy. Every truth push goes through the entry.
+    FString *const LogName = RawSinkLogName;
+    RawSinkLogName = nullptr;
+    const carla_gnss_raw_sink_destroy_fn Destroy = RawSinkDestroy;
+    if (!RawSinkExit::Registry().Activate(RawSinkEntry, RawSink,
+            [Destroy](void *Handle) { Destroy(Handle); }, [LogName]() { delete LogName; }))
+    {
+      // A fatal error stopped the outputs meanwhile: the sink is destroyed.
+      StopRawSink();
+      return;
+    }
+  }
+#if defined(WITH_ROS2)
+  if (RawSinkTimeMapFeed != nullptr)
+  {
+    // Wall stamp mode: from now on the sink is handed the stamp map on every
+    // world tick, starting with the kept intervals.
+    std::string Error;
+    if (!RawSinkTimeMapFeed->Attach(
+            (Episode != nullptr) ? Episode->GetStampClock() : nullptr, RawSinkEntry,
+            std::string(TCHAR_TO_UTF8(*GetName())), &Error))
+    {
+      UE_LOG(LogCarla, Error, TEXT("%s: %s; raw sink stopped."),
+          *GetName(), UTF8_TO_TCHAR(Error.c_str()));
+      StopRawSink();
+      return;
+    }
+  }
+#endif
   UE_LOG(LogCarla, Log, TEXT("%s: raw sink '%s' started (MGRS grid zone %s)"),
       *GetName(), *RawSinkLibrary, *MgrsDataAsset->MgrsGridZone);
 
@@ -265,12 +344,21 @@ bool AAutowareGnssSensor::IsStreamEnabledForRos()
 
 void AAutowareGnssSensor::StopRawSink()
 {
-  if (RawSink != nullptr && RawSinkDestroy != nullptr)
+#if PLATFORM_LINUX && defined(WITH_ROS2)
+  // Before the sink goes: the stamp map is never handed to it again.
+  delete RawSinkTimeMapFeed;
+#endif
+  RawSinkTimeMapFeed = nullptr;
+#if PLATFORM_LINUX
+  if (RawSinkEntry)
   {
-    // Detaches the sink from its receiver; its log callback is not called
-    // after this.
-    RawSinkDestroy(RawSink);
+    // Detaches the sink from its receiver (its log callback is not called
+    // after this), or waits until the destroy a fatal error started is done.
+    // An entry whose sink was never created is abandoned.
+    RawSinkExit::Registry().RemoveSink(RawSinkEntry);
+    RawSinkEntry.reset();
   }
+#endif
   RawSink = nullptr;
   RawSinkPush = nullptr;
   RawSinkDestroy = nullptr;
@@ -351,7 +439,9 @@ void AAutowareGnssSensor::PushRawSinkTruth()
     Truth.angular_velocity_radps[Axis] = AngularVelocity[Axis];
   }
   // Never blocks: the sink stamps the wall clock and does its I/O elsewhere.
-  RawSinkPush(RawSink, &Truth);
+  // Nothing reaches the sink once it is being destroyed or a fatal error
+  // stopped the outputs.
+  RawSinkEntry->Use([this, &Truth](void *Handle) { RawSinkPush(Handle, &Truth); });
 #endif
 }
 
@@ -362,7 +452,7 @@ void AAutowareGnssSensor::PostPhysTick(UWorld *World, ELevelTick TickType, float
   StartRawSinkOnce();
   // Read once per frame: this frame's ROS 2 publish below follows it.
   bRos2StreamEnabled = IsStreamEnabledForRos();
-  if (RawSink != nullptr)
+  if (RawSinkEntry)
   {
     // Independent of the ROS 2 publish below and of its ROS flag.
     PushRawSinkTruth();

@@ -21,6 +21,9 @@
 #include "Carla/Traffic/TrafficLightManager.h"
 #include "Carla/Actor/ActorData.h"
 #include "Carla/Sensor/Sensor.h"
+#if PLATFORM_LINUX
+#include "Carla/Sensor/RawSinkExit.h"
+#endif
 
 #include <util/disable-ue4-macros.h>
 #include <carla/Logging.h>
@@ -34,6 +37,11 @@
 #include <carla/ros2/middleware/Middleware.h>
 #include <carla/ros2/middleware/MiddlewareConfig.h>
 #include <carla/ros2/middleware/ActiveMiddleware.h>
+#if defined(WITH_ROS2)
+#include <carla/ros2/Ros2StampNs.h>
+#include <carla/ros2/StampClock.h>
+#include <carla/ros2/StampClockRuntime.h>
+#endif
 #include <carla/streaming/EndPoint.h>
 #include <carla/streaming/Server.h>
 #include <util/enable-ue4-macros.h>
@@ -57,6 +65,11 @@
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include <util/ue-header-guard-end.h>
+
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 #include <cstdlib>
 #include <cstring>
@@ -159,6 +172,50 @@ static void FCarlaEngine_PrepareGeneratedWorld(UWorld *World, const carla::multi
   }
 }
 
+// A -ros2-stamp-* error the server must not run with: (a) every output stops
+// at once, before anything else (the raw sinks get nothing more once the raw
+// sink outputs in flight ended, waited for at most 100 ms; the ROS 2 outputs
+// are disabled), then one grep-able line on stderr and in the log,
+// (b) the raw sinks are destroyed and their libraries shut down (RawSinkExit),
+// which finishes and publishes their records, waited for at most 2 s, and
+// (c) the process exits at once. No final record is written, so the run
+// cannot pass as complete. Callable from any thread.
+static void FCarlaEngine_StopOnStampClockError(const char *Code, const std::string &Detail)
+{
+  const auto StopRos2 = []()
+  {
+#if defined(WITH_ROS2)
+    carla::ros2::ROS2::GetInstance()->DisableOutputs();
+#endif
+  };
+  const auto WriteErrorLine = [Code, &Detail]()
+  {
+    UE_LOG(LogCarla, Error, TEXT("stamp_clock error=%s detail=\"%s\". Shutting down."),
+        UTF8_TO_TCHAR(Code), UTF8_TO_TCHAR(Detail.c_str()));
+    fprintf(stderr, "stamp_clock error=%s detail=\"%s\"\n", Code, Detail.c_str());
+    fflush(stderr);
+  };
+#if PLATFORM_LINUX
+  const RawSinkExit::FFinishResult Finished =
+      RawSinkExit::Registry().FatalStop(StopRos2, WriteErrorLine, std::chrono::milliseconds(2000));
+  UE_LOG(LogCarla, Log,
+      TEXT("stamp_clock raw_sinks_finished=%llu libraries=%llu timed_out=%d stuck_outputs=%d"),
+      static_cast<unsigned long long>(Finished.Sinks),
+      static_cast<unsigned long long>(Finished.Libraries), Finished.bTimedOut ? 1 : 0,
+      Finished.StuckOutputs);
+  fprintf(stderr, "stamp_clock raw_sinks_finished=%llu libraries=%llu timed_out=%d stuck_outputs=%d\n",
+      static_cast<unsigned long long>(Finished.Sinks),
+      static_cast<unsigned long long>(Finished.Libraries), Finished.bTimedOut ? 1 : 0,
+      Finished.StuckOutputs);
+  fflush(stderr);
+#else
+  StopRos2();
+  WriteErrorLine();
+#endif
+  GLog->Flush();
+  FPlatformMisc::RequestExit(true);
+}
+
 // =============================================================================
 // -- FCarlaEngine -------------------------------------------------------------
 // =============================================================================
@@ -184,6 +241,20 @@ FCarlaEngine::~FCarlaEngine()
     auto ROS2 = carla::ros2::ROS2::GetInstance();
     if (ROS2->IsEnabled())
       ROS2->Shutdown();
+    ROS2->SetStampClock(nullptr);
+    if (StampClock)
+    {
+      // The outputs are stopped: write the final record of the run.
+      std::string Error;
+      if (!StampClock->Finish(&Error))
+      {
+        UE_LOG(LogCarla, Error, TEXT("stamp_clock error=final detail=\"%s\""),
+            UTF8_TO_TCHAR(Error.c_str()));
+        fprintf(stderr, "stamp_clock error=final detail=\"%s\"\n", Error.c_str());
+        fflush(stderr);
+      }
+      StampClock.reset();
+    }
     #endif
     FWorldDelegates::OnWorldTickStart.Remove(OnPreTickHandle);
     FWorldDelegates::OnWorldPostActorTick.Remove(OnPostTickHandle);
@@ -205,6 +276,13 @@ void FCarlaEngine::NotifyInitGame(const UCarlaSettings &Settings)
   TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
   if (!bIsRunning)
   {
+    // Before anything starts, so that a refused configuration leaves
+    // nothing half-built behind.
+    if (!SetUpStampClock(Settings))
+    {
+      return;
+    }
+
     // Content packs are discovered when the engine subsystem initializes;
     // this is the no-op safety net that guarantees they are mounted before
     // the RPC server answers its first get_available_maps.
@@ -562,6 +640,8 @@ void FCarlaEngine::NotifyInitGame(const UCarlaSettings &Settings)
       else
       {
         UE_LOG(LogCarla, Log, TEXT("ROS2: enabled with middleware '%s'."), *Settings.RmwName);
+        // Wall mode stamps (nullptr keeps the simulation-time stamps).
+        ROS2->SetStampClock(StampClock);
         if (Settings.RmwName == TEXT("fastdds"))
         {
           // Mirrors the transport default applied in FastDDSSharedParticipant:
@@ -594,6 +674,18 @@ void FCarlaEngine::NotifyInitGame(const UCarlaSettings &Settings)
     UE_LOG(LogCarla, Log, TEXT("ROS2: ROS2 extension not build..."));
   #endif
 
+  #if defined(WITH_ROS2)
+  // Wall mode needs the native ROS 2 runtime: it is what refuses unsupported
+  // outputs (cameras) and carries the mapped stamps. Without it (no -ros2, or
+  // the middleware failed to start) the run must not go on in wall mode.
+  if (StampClock && !carla::ros2::ROS2::GetInstance()->IsEnabled())
+  {
+    StampClock->RaiseFatal("-ros2-stamp-clock=wall requires the native ROS 2 "
+                           "interface (-ros2) to be enabled and started");
+    return;
+  }
+  #endif
+
   bMapChanged = true;
 }
 
@@ -604,6 +696,19 @@ void FCarlaEngine::NotifyBeginEpisode(UCarlaEpisode &Episode)
   {
     std::scoped_lock<std::mutex> Lock(FrameToProcessMutex);
     CurrentEpisode = &Episode;
+    #if defined(WITH_ROS2)
+    // The episode updates the StampClock on its ticks. A new episode number
+    // makes the StampClock start a new interval sequence (episode change) on
+    // the episode's first tick. By then the previous episode's outputs have
+    // stopped: its actors ended play (a paced IMU stops and joins its
+    // publisher thread and counts what it dropped), so the largest stamp
+    // actually sent (T_old) is final before the new episode starts.
+    if (StampClock)
+    {
+      Episode.StampClock = StampClock;
+      Episode.StampClockEpisode = ++StampClockEpisodes;
+    }
+    #endif
     // The new episode has a new actor registry.
     MappedId.clear();
     MirrorState.Reset();
@@ -1008,7 +1113,132 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
   if (CurrentEpisode)
   {
     CurrentEpisode->TickTimers(DeltaSeconds);
+    CheckStampClock();
   }
+}
+
+bool FCarlaEngine::SetUpStampClock(const UCarlaSettings &Settings)
+{
+  if (!Settings.ROS2StampClockError.IsEmpty())
+  {
+    FCarlaEngine_StopOnStampClockError("invalid_args", TCHAR_TO_UTF8(*Settings.ROS2StampClockError));
+    return false;
+  }
+#if defined(WITH_ROS2)
+  // Validated in UCarlaSettings::LoadSettings; parsed again here for the
+  // configuration itself (same function, same result).
+  std::vector<std::string> Args;
+  for (const FString &Arg : Settings.ROS2StampClockArgs)
+  {
+    Args.emplace_back(TCHAR_TO_UTF8(*Arg));
+  }
+  std::string Error;
+  std::vector<std::string> Ignored;
+  const std::optional<carla::ros2::StampClockConfig> Parsed =
+      carla::ros2::ParseStampClockArgs(Args, &Error, &Ignored);
+  if (!Parsed)
+  {
+    FCarlaEngine_StopOnStampClockError("invalid_args", Error);
+    return false;
+  }
+  std::string IgnoredText;
+  for (const std::string &Arg : Ignored)
+  {
+    IgnoredText += (IgnoredText.empty() ? "" : ",") + Arg;
+  }
+  if (Parsed->mode == carla::ros2::StampMode::Sim)
+  {
+    // Sim mode: no StampClock; every output keeps its simulation-time stamp.
+    fprintf(stdout, "stamp_clock mode=sim run_id=0 back_ns=0 log_dir= ignored_args=%s\n",
+        IgnoredText.c_str());
+    fflush(stdout);
+    UE_LOG(LogCarla, Log, TEXT("stamp_clock mode=sim run_id=0 back_ns=0 log_dir= ignored_args=%s"),
+        UTF8_TO_TCHAR(IgnoredText.c_str()));
+    return true;
+  }
+  if (!Settings.PrimaryIP.empty())
+  {
+    // A secondary plays the primary's frames (SetTimers); the stamp map is
+    // made on the primary only.
+    FCarlaEngine_StopOnStampClockError("unsupported_server",
+        "-ros2-stamp-clock=wall is not supported on a multi-GPU secondary server");
+    return false;
+  }
+  {
+    // The stamps follow the wall clock; ROS time has int32 seconds.
+    const int64_t NowNs = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    carla::ros2::RosStamp Probe;
+    if (!carla::ros2::SplitStampNs(NowNs, &Probe))
+    {
+      FCarlaEngine_StopOnStampClockError("stamp_out_of_range",
+          "the wall clock does not fit the int32 seconds of ROS time");
+      return false;
+    }
+  }
+  carla::ros2::StampClockConfig Config = *Parsed;
+  // L_back: the largest span an output may point before s_k (see
+  // DefaultStampBackNs). It assumes ticks of at most kStampMaxTickNs; a
+  // longer tick fails the run (StampClockRuntime::OnTick).
+  Config.back_ns = carla::ros2::DefaultStampBackNs();
+  auto Runtime = std::make_shared<carla::ros2::StampClockRuntime>(
+      Config, carla::ros2::NewStampRunId());
+  // A fatal error stops the server where it is raised (any thread): no tick
+  // cue is needed, no further output goes out, and no final is written.
+  Runtime->SetFatalHandler([](const std::string &Reason)
+  {
+    // Stops every output first (before any log line), then exits.
+    FCarlaEngine_StopOnStampClockError("fatal", Reason);
+  });
+  if (!Runtime->Start(&Error))
+  {
+    FCarlaEngine_StopOnStampClockError("log_open", Error);
+    return false;
+  }
+  fprintf(stdout, "stamp_clock mode=wall run_id=%llu back_ns=%lld log_dir=%s ignored_args=%s\n",
+      static_cast<unsigned long long>(Runtime->run_id()),
+      static_cast<long long>(Config.back_ns), Config.log_dir.c_str(), IgnoredText.c_str());
+  fflush(stdout);
+  UE_LOG(LogCarla, Log, TEXT("stamp_clock mode=wall run_id=%llu back_ns=%lld log_dir=%s ignored_args=%s"),
+      static_cast<unsigned long long>(Runtime->run_id()),
+      static_cast<long long>(Config.back_ns), UTF8_TO_TCHAR(Config.log_dir.c_str()),
+      UTF8_TO_TCHAR(IgnoredText.c_str()));
+  StampClock = std::move(Runtime);
+  return true;
+#else
+  // Without ROS 2 only sim mode exists (wall was refused above).
+  std::string IgnoredText;
+  for (const FString &Arg : Settings.ROS2StampClockArgs)
+  {
+    if (!Arg.Equals(TEXT("-ros2-stamp-clock=sim"), ESearchCase::CaseSensitive))
+    {
+      IgnoredText += (IgnoredText.empty() ? "" : ",") + std::string(TCHAR_TO_UTF8(*Arg));
+    }
+  }
+  fprintf(stdout, "stamp_clock mode=sim run_id=0 back_ns=0 log_dir= ignored_args=%s\n",
+      IgnoredText.c_str());
+  fflush(stdout);
+  return true;
+#endif
+}
+
+void FCarlaEngine::CheckStampClock()
+{
+#if defined(WITH_ROS2)
+  if (!StampClock)
+  {
+    return;
+  }
+  std::string Reason;
+  if (StampClock->TakeLogError(&Reason))
+  {
+    // The run goes on, but no final record will be written.
+    UE_LOG(LogCarla, Error, TEXT("stamp_clock error=log_write detail=\"%s\""),
+        UTF8_TO_TCHAR(Reason.c_str()));
+    fprintf(stderr, "stamp_clock error=log_write detail=\"%s\"\n", Reason.c_str());
+    fflush(stderr);
+  }
+#endif
 }
 
 void FCarlaEngine::OnBeginFrame()

@@ -7,6 +7,8 @@
 #include "carla/Logging.h"
 #include "carla/ros2/ROS2.h"
 #include "carla/ros2/ROS2SensorTypes.h"
+#include "carla/ros2/Ros2StampNs.h"
+#include "carla/ros2/StampClockRuntime.h"
 #include "carla/geom/GeoLocation.h"
 #include "carla/geom/Vector3D.h"
 #include "carla/sensor/data/DVSEvent.h"
@@ -156,26 +158,123 @@ void ROS2::SetFrame(uint64_t frame) {
 }
 
 void ROS2::SetTimestamp(double timestamp) {
-  double integral;
-  const double fractional = std::modf(timestamp, &integral);
-  const double multiplier = 1000000000.0;
-  const Stamp stamp{
-      static_cast<int32_t>(integral),
-      static_cast<uint32_t>(fractional * multiplier)};
+  // Sim mode: the conversion this function has always used.
+  const RosStamp sim = SimStampFromSeconds(timestamp);
+  SetFrameStamp(Stamp{sim.seconds, sim.nanoseconds});
+}
+
+void ROS2::SetTimestampNs(int64_t stamp_ns) {
+  std::shared_ptr<StampClockRuntime> stamp_clock = GetStampClock();
+  RosStamp wall;
+  if (!SplitStampNs(stamp_ns, &wall)) {
+    // ROS time has int32 seconds. StampClockRuntime::OnTick refuses such a
+    // stamp already; never reuse the previous frame stamp: the run fails and
+    // nothing more is output.
+    _enabled = false;
+    if (stamp_clock) {
+      stamp_clock->RaiseFatal("frame stamp " + std::to_string(stamp_ns) +
+                              " ns is outside the ROS time range (int32 seconds)");
+    }
+    return;
+  }
+  // Only a stamp that actually went out counts for the next episode's start;
+  // /clock or any other frame-synchronous output of the frame (same stamp)
+  // records it (NoteFrameOutputSent).
+  NoteFrameOutputSent(SetFrameStamp(Stamp{wall.seconds, wall.nanoseconds}));
+}
+
+void ROS2::NoteFrameOutputSent(bool sent) const {
+  if (!sent || !_wall_stamps.load()) {
+    return;
+  }
+  if (std::shared_ptr<StampClockRuntime> stamp_clock = GetStampClock()) {
+    stamp_clock->NoteFrameSent();
+  }
+}
+
+void ROS2::NotePendingDropped(uint64_t count) const {
+  if (count == 0u) {
+    return;
+  }
+  if (std::shared_ptr<StampClockRuntime> stamp_clock = GetStampClock()) {
+    stamp_clock->AddPendingDropped(count);
+  }
+}
+
+void ROS2::SetStampClock(std::shared_ptr<StampClockRuntime> stamp_clock) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  _stamp_clock = std::move(stamp_clock);
+  _wall_stamps = static_cast<bool>(_stamp_clock);
+}
+
+std::shared_ptr<StampClockRuntime> ROS2::GetStampClock() const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _stamp_clock;
+}
+
+bool ROS2::ResolveImuStamp(
+    double time_offset_seconds,
+    carla::streaming::detail::stream_id_type stream_id,
+    Stamp &stamp,
+    std::shared_ptr<StampClockRuntime> &stamp_clock,
+    int64_t &stamp_ns) const {
+  Stamp frame;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    stamp_clock = _stamp_clock;
+    frame = _stamp;
+  }
+  if (!stamp_clock) {
+    // Sim mode: the double path, clamped at 0, exactly as before.
+    const RosStamp sim = SimImuStamp(RosStamp{frame.seconds, frame.nanoseconds}, time_offset_seconds);
+    stamp = Stamp{sim.seconds, sim.nanoseconds};
+    return true;
+  }
+  // Wall mode: int64 ns only. The sample's own simulation time s_k - lag
+  // selects the interval; negative times are kept.
+  const int64_t lag_ns = SimTimeNs(time_offset_seconds);
+  const std::optional<int64_t> resolved =
+      stamp_clock->ImuStampNs(static_cast<uint32_t>(stream_id), lag_ns);
+  RosStamp wall;
+  if (!resolved || !SplitStampNs(*resolved, &wall)) {
+    // Before the lower bound of a new episode (episode_drop), or the run
+    // failed (fatal; ImuStampNs checked the ROS time range).
+    return false;
+  }
+  stamp_ns = *resolved;
+  stamp = Stamp{wall.seconds, wall.nanoseconds};
+  return true;
+}
+
+bool ROS2::RefuseAsyncOutput(const char *what) const {
+  std::shared_ptr<StampClockRuntime> stamp_clock = GetStampClock();
+  if (!stamp_clock) {
+    return false;
+  }
+  // Asynchronous outputs have no defined sample time in the stamp map yet;
+  // the run must not go on with them (the owner stops the simulator).
+  stamp_clock->RaiseFatal(std::string(what) +
+      " ROS 2 output is asynchronous and not supported with -ros2-stamp-clock=wall");
+  return true;
+}
+
+bool ROS2::SetFrameStamp(const Stamp &stamp) {
   std::shared_ptr<CarlaClockPublisher> clock_publisher;
   {
     std::lock_guard<std::mutex> lock(_mutex);
     _stamp = stamp;
     clock_publisher = _clock_publisher;
   }
+  bool clock_sent = false;
   if (clock_publisher) {
     clock_publisher->Write(stamp.seconds, stamp.nanoseconds);
-    clock_publisher->Publish();
+    clock_sent = clock_publisher->Publish();
   }
 #if defined(WITH_ROS2_DEMO)
   _basic_publisher->SetData("Hello from Carla!");
   _basic_publisher->Publish();
 #endif
+  return clock_sent;
 }
 
 ROS2::Stamp ROS2::GetStamp() const {
@@ -580,7 +679,7 @@ std::string ParentFrameOrMap(const std::string &parent_chain) {
 
 }  // namespace
 
-void ROS2::PublishTransform(
+bool ROS2::PublishTransform(
     void *actor, const Stamp &stamp, const carla::geom::Transform &sensor_transform) {
   std::shared_ptr<CarlaTransformPublisher> transform_publisher;
   std::string parent_frame;
@@ -589,7 +688,7 @@ void ROS2::PublishTransform(
     std::lock_guard<std::mutex> lock(_mutex);
     transform_publisher = GetOrCreateTransformPublisherLocked(actor);
     if (!transform_publisher) {
-      return;
+      return false;
     }
     parent_frame = ParentFrameOrMap(BuildParentChain(actor));
     frame_id = LookupFrameId(actor);
@@ -598,7 +697,7 @@ void ROS2::PublishTransform(
       stamp.seconds, stamp.nanoseconds, parent_frame, frame_id,
       sensor_transform.location.x, sensor_transform.location.y, sensor_transform.location.z,
       sensor_transform.rotation.pitch, sensor_transform.rotation.yaw, sensor_transform.rotation.roll);
-  transform_publisher->Publish();
+  return transform_publisher->Publish();
 }
 
 void ROS2::ProcessDataFromCamera(
@@ -608,6 +707,9 @@ void ROS2::ProcessDataFromCamera(
     int W, int H, float Fov,
     const carla::SharedBufferView buffer,
     void *actor) {
+  if (RefuseAsyncOutput("camera")) {
+    return;
+  }
   const Stamp stamp = GetStamp();
   // Image dimensions + FOV are now read straight from ImageSerializer's
   // per-frame header inside the camera publisher's WriteCameraInfo call;
@@ -688,9 +790,9 @@ void ROS2::ProcessDataFromGNSS(
   if (auto base = GetOrCreateSensor(ESensors::GnssSensor, stream_id, actor)) {
     auto publisher = std::dynamic_pointer_cast<CarlaGNSSPublisher>(base);
     publisher->Write(stamp.seconds, stamp.nanoseconds, data.latitude, data.longitude, data.altitude);
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromIMU(
@@ -709,9 +811,9 @@ void ROS2::ProcessDataFromIMU(
         accelerometer.x, accelerometer.y, accelerometer.z,
         gyroscope.x, gyroscope.y, gyroscope.z,
         compass);
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromIMUStamped(
@@ -723,14 +825,13 @@ void ROS2::ProcessDataFromIMUStamped(
     carla::geom::Vector3D gyroscope,
     float compass,
     void *actor) {
-  Stamp stamp = GetStamp();
-  double t = static_cast<double>(stamp.seconds) + 1e-9 * static_cast<double>(stamp.nanoseconds)
-      - time_offset_seconds;
-  if (t < 0.0) {
-    t = 0.0;
+  Stamp stamp;
+  std::shared_ptr<StampClockRuntime> stamp_clock;
+  int64_t stamp_ns = 0;
+  if (!ResolveImuStamp(time_offset_seconds, stream_id, stamp, stamp_clock, stamp_ns)) {
+    return;
   }
-  stamp.seconds = static_cast<int32_t>(t);
-  stamp.nanoseconds = static_cast<uint32_t>((t - static_cast<double>(stamp.seconds)) * 1e9);
+  bool sent = false;
   if (auto base = GetOrCreateSensor(ESensors::InertialMeasurementUnit, stream_id, actor)) {
     auto publisher = std::dynamic_pointer_cast<CarlaIMUPublisher>(base);
     publisher->Write(
@@ -738,9 +839,14 @@ void ROS2::ProcessDataFromIMUStamped(
         accelerometer.x, accelerometer.y, accelerometer.z,
         gyroscope.x, gyroscope.y, gyroscope.z,
         compass);
-    publisher->Publish();
+    sent = publisher->Publish();
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  // The transform carries the sample's stamp too: a stamp counts for the next
+  // episode's start when any output with it actually went out.
+  sent = PublishTransform(actor, stamp, sensor_transform) || sent;
+  if (sent && stamp_clock) {
+    stamp_clock->NotePublished(stamp_ns);
+  }
 }
 
 std::function<void()> ROS2::PrepareIMUStamped(
@@ -752,14 +858,13 @@ std::function<void()> ROS2::PrepareIMUStamped(
     carla::geom::Vector3D gyroscope,
     float compass,
     void *actor) {
-  Stamp stamp = GetStamp();
-  double t = static_cast<double>(stamp.seconds) + 1e-9 * static_cast<double>(stamp.nanoseconds)
-      - time_offset_seconds;
-  if (t < 0.0) {
-    t = 0.0;
+  Stamp stamp;
+  std::shared_ptr<StampClockRuntime> stamp_clock;
+  int64_t stamp_ns = 0;
+  if (!ResolveImuStamp(time_offset_seconds, stream_id, stamp, stamp_clock, stamp_ns)) {
+    // Not output (wall mode, see ResolveImuStamp): a task that does nothing.
+    return []() {};
   }
-  stamp.seconds = static_cast<int32_t>(t);
-  stamp.nanoseconds = static_cast<uint32_t>((t - static_cast<double>(stamp.seconds)) * 1e9);
   std::shared_ptr<CarlaIMUPublisher> publisher;
   if (auto base = GetOrCreateSensor(ESensors::InertialMeasurementUnit, stream_id, actor)) {
     publisher = std::dynamic_pointer_cast<CarlaIMUPublisher>(base);
@@ -778,21 +883,27 @@ std::function<void()> ROS2::PrepareIMUStamped(
     }
   }
   return [publisher, transform_publisher, parent_frame, frame_id, stamp,
-          sensor_transform, accelerometer, gyroscope, compass]() {
+          sensor_transform, accelerometer, gyroscope, compass, stamp_clock, stamp_ns]() {
+    bool sent = false;
     if (publisher) {
       publisher->Write(
           stamp.seconds, stamp.nanoseconds,
           accelerometer.x, accelerometer.y, accelerometer.z,
           gyroscope.x, gyroscope.y, gyroscope.z,
           compass);
-      publisher->Publish();
+      sent = publisher->Publish();
     }
     if (transform_publisher) {
       transform_publisher->Write(
           stamp.seconds, stamp.nanoseconds, parent_frame, frame_id,
           sensor_transform.location.x, sensor_transform.location.y, sensor_transform.location.z,
           sensor_transform.rotation.pitch, sensor_transform.rotation.yaw, sensor_transform.rotation.roll);
-      transform_publisher->Publish();
+      sent = transform_publisher->Publish() || sent;
+    }
+    // A stamp counts for the next episode's start when any output with it
+    // (the sample or its transform) actually went out.
+    if (sent && stamp_clock) {
+      stamp_clock->NotePublished(stamp_ns);
     }
   };
 }
@@ -804,6 +915,9 @@ void ROS2::ProcessDataFromDVS(
     const carla::SharedBufferView buffer,
     int /*W*/, int /*H*/, float /*Fov*/,
     void *actor) {
+  if (RefuseAsyncOutput("DVS camera")) {
+    return;
+  }
   const Stamp stamp = GetStamp();
   if (auto base = GetOrCreateSensor(ESensors::DVSCamera, stream_id, actor)) {
     auto publisher = std::dynamic_pointer_cast<CarlaDVSCameraPublisher>(base);
@@ -884,9 +998,9 @@ void ROS2::ProcessDataFromLidar(
           stamp.seconds, stamp.nanoseconds, 1u, width,
           reinterpret_cast<const std::uint8_t *>(data._points.data()));
     }
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromSemanticLidar(
@@ -902,9 +1016,9 @@ void ROS2::ProcessDataFromSemanticLidar(
     publisher->WritePointCloud(
         stamp.seconds, stamp.nanoseconds, 1u, width,
         reinterpret_cast<const std::uint8_t *>(data._ser_points.data()));
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromRadar(
@@ -920,9 +1034,9 @@ void ROS2::ProcessDataFromRadar(
     publisher->WritePointCloud(
         stamp.seconds, stamp.nanoseconds, 1u, width,
         reinterpret_cast<const std::uint8_t *>(data._detections.data()));
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromObstacleDetection(
@@ -949,9 +1063,9 @@ void ROS2::ProcessDataFromCollisionSensor(
   if (auto base = GetOrCreateSensor(ESensors::CollisionSensor, stream_id, actor)) {
     auto publisher = std::dynamic_pointer_cast<CarlaCollisionPublisher>(base);
     publisher->Write(stamp.seconds, stamp.nanoseconds, other_actor, impulse.x, impulse.y, impulse.z);
-    publisher->Publish();
+    NoteFrameOutputSent(publisher->Publish());
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::ProcessDataFromStatusSensor(
@@ -1091,6 +1205,8 @@ void ROS2::ProcessDataFromStatusSensor(
   publisher->SetHazardLights(hazard_on);
 
   publisher->Publish(stamp.seconds, stamp.nanoseconds);
+  // Any of the reports sent counts (Publish() is true only if all were).
+  NoteFrameOutputSent(publisher->AnySent());
 }
 
 void ROS2::ProcessAutowareLocalization(
@@ -1124,6 +1240,8 @@ void ROS2::ProcessAutowareLocalization(
       data.vel_x_mps, data.vel_y_mps, data.vel_z_mps,
       data.angVel_x_mps, data.angVel_y_mps, data.angVel_z_mps);
   publisher->Publish();
+  // Any of its topics sent counts (Publish() is true only if all were).
+  NoteFrameOutputSent(publisher->AnySent());
 }
 
 void ROS2::ProcessDataFromAutowareGNSS(
@@ -1147,13 +1265,15 @@ void ROS2::ProcessDataFromAutowareGNSS(
           sensor_world_transform.rotation.roll,
           mgrs_offset_position[0], mgrs_offset_position[1], mgrs_offset_position[2]);
       publisher->Publish();
+      // Any of its topics sent counts (Publish() is true only if all were).
+      NoteFrameOutputSent(publisher->AnySent());
     } else {
       log_error(
           "ROS2::ProcessDataFromAutowareGNSS: publisher type mismatch for actor", actor,
           "- the actor was dispatched as both regular and Autoware GNSS; ignoring this sample.");
     }
   }
-  PublishTransform(actor, stamp, sensor_transform);
+  NoteFrameOutputSent(PublishTransform(actor, stamp, sensor_transform));
 }
 
 void ROS2::Shutdown() {
@@ -1170,6 +1290,8 @@ void ROS2::Shutdown() {
   _autoware_status_publishers.clear();
   _autoware_localization_publishers.clear();
   _clock_publisher.reset();
+  _stamp_clock.reset();
+  _wall_stamps = false;
   _enabled = false;
 #if defined(WITH_ROS2_DEMO)
   _basic_publisher.reset();

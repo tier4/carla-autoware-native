@@ -5,6 +5,7 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "carla/ros2/publishers/AutowareVehicleStatusPublisher.h"
+#include "carla/ros2/publishers/PublishTally.h"
 
 #include "carla/Logging.h"
 #include "carla/ros2/middleware/QosProfile.h"
@@ -182,14 +183,17 @@ bool AutowareVehicleStatusPublisher::Publish() {
   _impl->hazard_lights.GetMessage()->stamp.sec = _seconds;
   _impl->hazard_lights.GetMessage()->stamp.nanosec = _nanoseconds;
 
-  bool ok = true;
-  ok &= _impl->velocity.Publish();
-  ok &= _impl->steering.Publish();
-  ok &= _impl->control_mode.Publish();
-  ok &= _impl->gear.Publish();
-  ok &= _impl->turn_indicators.Publish();
-  ok &= _impl->hazard_lights.Publish();
-  return ok;
+  // All six reports carry the stamp (velocity in its header, the others in
+  // their stamp field, set above).
+  PublishTally tally;
+  tally.Add(_impl->velocity.Publish(), true);
+  tally.Add(_impl->steering.Publish(), true);
+  tally.Add(_impl->control_mode.Publish(), true);
+  tally.Add(_impl->gear.Publish(), true);
+  tally.Add(_impl->turn_indicators.Publish(), true);
+  tally.Add(_impl->hazard_lights.Publish(), true);
+  _any_sent = tally.any_stamped;
+  return tally.all;
 }
 
 }  // namespace ros2
