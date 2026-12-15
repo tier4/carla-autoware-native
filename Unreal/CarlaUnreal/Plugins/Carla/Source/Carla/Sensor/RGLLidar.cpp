@@ -29,6 +29,10 @@
 
 #include <cmath>
 
+#if PLATFORM_LINUX
+#include "Carla/TGL/TglRig.inl"
+#endif
+
 /// Root of Sensor's attach chain (the actor carrying CARLA's World Partition streaming source when the sensor
 /// rides on a spawned vehicle), or nullptr when the sensor is not attached.
 static AActor* RglLidarAttachRootActor(const AActor* Sensor)
@@ -123,6 +127,9 @@ void ARGLLidar::Set(const FActorDescription& ActorDescription)
 void ARGLLidar::BeginPlay()
 {
     Super::BeginPlay();
+#if PLATFORM_LINUX
+    if (TglRig::Enabled()) return;
+#endif
 
     LidarMeasurement = carla::sensor::data::LidarData(Description.Channels);
 
@@ -137,6 +144,9 @@ void ARGLLidar::BeginPlay()
 void ARGLLidar::EndPlay(EEndPlayReason::Type EndPlayReason)
 {
     DestroyRGLGraph();
+#if PLATFORM_LINUX
+    TglRig::Stop(this);
+#endif
     Super::EndPlay(EndPlayReason);
 }
 
@@ -147,6 +157,15 @@ void ARGLLidar::EndPlay(EEndPlayReason::Type EndPlayReason)
 void ARGLLidar::PostPhysTick(UWorld* World, ELevelTick TickType, float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(ARGLLidar::PostPhysTick);
+
+#if PLATFORM_LINUX
+    if (TglRig::Enabled())
+    {
+        if (UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(World))
+            TglRig::Publish(this, World, Episode->GetElapsedGameTime());
+        return;
+    }
+#endif
 
     // Synchronize RGL scene time with CARLA episode time (same as /clock topic).
     if (IRGLBackend* RGLBackend = FRGLBackendRegistry::Get())

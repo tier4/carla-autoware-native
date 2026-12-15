@@ -19,6 +19,8 @@
 
 #### Sensor simulation
 
+* **Taiga GPU LiDAR** — select `-tgl` on Linux for an eight-head UDP rig with 4 kHz vehicle poses and optional J6 reflectivity.
+
 * Added support for **NVIDIA NuRec 26.04**: a recorded real-world drive becomes a scene CARLA can simulate. CARLA owns the physics and the clock, and the NuRec renderer produces photoreal camera frames and lidar sweeps of the reconstructed scene. All the cameras due in a tick are rendered in one batched round trip, the ego and the other vehicles can be re-driven with CARLA physics or the Traffic Manager, and asset editing swaps the rendered asset of a vehicle or inserts a clone with a shifted trajectory. See `Docs/nvidia_nurec.md`.
 * Added support for **NVIDIA Cosmos** (Cosmos 2.5, 2.5-AV and Cosmos 3), to turn a recorded run into photoreal variations of itself with a different weather, time of day or road surface: `PythonAPI/examples/nvidia/cosmos/` captures frame-exact multi-camera clips with their depth, segmentation and edge control videos, exports the ground truth as an NVIDIA ClipGT scene package, and submits the generation jobs through the `carla-cosmos` CLI. See `Docs/nvidia_cosmos.md`.
 * Integrated **NVIDIA DLSS 4.5** in the simulator: DLSS Super Resolution upscales any camera sensor rendered at a fraction of its output resolution, and DLSS Ray Reconstruction denoises the path-traced frames of the ray-traced lens cameras so they run in real time at low sample counts. See `Docs/core_dlss.md`.
