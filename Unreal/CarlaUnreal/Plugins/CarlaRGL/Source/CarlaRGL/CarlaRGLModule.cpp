@@ -2,6 +2,8 @@
 #include "RGLDynLoader.h"
 #include "Carla/RGL/IRGLBackend.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 
 DEFINE_LOG_CATEGORY(LogCarlaRGL);
 
@@ -32,6 +34,13 @@ static FString GetCarlaRGLBinDir()
 void FCarlaRGLModule::StartupModule()
 {
 #ifdef WITH_RGL
+#if PLATFORM_LINUX
+    if (FParse::Param(FCommandLine::Get(), TEXT("tgl")))
+    {
+        UE_LOG(LogCarlaRGL, Log, TEXT("TGL selected, skipping RGL and its ROS bridge."));
+        return;
+    }
+#endif
     FString BinDir = GetCarlaRGLBinDir();
 
     // 1. Load and init RclcppBridge FIRST (before RGL and before CARLA's DDS).

@@ -1,6 +1,8 @@
 CARLA with RobotecGPULidar (RGL)
 ================================
 
+For the optional Linux Taiga GPU LiDAR backend, see the [TGL rig guide](Docs/tgl/README.md).
+
 This document describes how to build and run CARLA with
 [RobotecGPULidar (RGL)](https://github.com/RobotecAI/RobotecGPULidar) — a
 GPU-accelerated ray-traced LiDAR simulation library. The setup is driven by

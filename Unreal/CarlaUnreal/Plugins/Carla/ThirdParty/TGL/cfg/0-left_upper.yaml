@@ -1,0 +1,396 @@
+sensor_model: OT128
+source_ip: 127.0.0.2
+destination_ip: 127.0.0.1
+source_port: 32100
+ptc_port: 32200
+http_port: 0
+destination_port: 22322
+rpm: 600
+return_mode: Dual
+sync_angle_deg: 0
+high_resolution: true
+channels:
+  1:
+    elevation_deg: 14.9976
+    azimuth_offset_deg: 0.0871341
+  2:
+    elevation_deg: 13.3035
+    azimuth_offset_deg: 0.0782451
+  3:
+    elevation_deg: 11.7805
+    azimuth_offset_deg: 1.25296
+  4:
+    elevation_deg: 10.5111
+    azimuth_offset_deg: 1.26212
+  5:
+    elevation_deg: 9.84555
+    azimuth_offset_deg: 0.083571
+  6:
+    elevation_deg: 9.1753
+    azimuth_offset_deg: 0.0858347
+  7:
+    elevation_deg: 8.50548
+    azimuth_offset_deg: 0.0852919
+  8:
+    elevation_deg: 7.82528
+    azimuth_offset_deg: 0.083755
+  9:
+    elevation_deg: 7.47531
+    azimuth_offset_deg: 1.27583
+  10:
+    elevation_deg: 7.12656
+    azimuth_offset_deg: 1.28222
+  11:
+    elevation_deg: 6.78351
+    azimuth_offset_deg: 1.28152
+  12:
+    elevation_deg: 6.42816
+    azimuth_offset_deg: 1.28918
+  13:
+    elevation_deg: 6.07602
+    azimuth_offset_deg: 1.28872
+  14:
+    elevation_deg: 5.71986
+    azimuth_offset_deg: 1.29221
+  15:
+    elevation_deg: 5.36556
+    azimuth_offset_deg: 1.29317
+  16:
+    elevation_deg: 5.00072
+    azimuth_offset_deg: 1.28783
+  17:
+    elevation_deg: 4.63903
+    azimuth_offset_deg: 0.0890134
+  18:
+    elevation_deg: 4.28188
+    azimuth_offset_deg: 0.0885135
+  19:
+    elevation_deg: 3.91593
+    azimuth_offset_deg: 0.0907308
+  20:
+    elevation_deg: 3.55456
+    azimuth_offset_deg: 0.0876166
+  21:
+    elevation_deg: 3.19087
+    azimuth_offset_deg: 0.0757044
+  22:
+    elevation_deg: 2.82385
+    azimuth_offset_deg: 0.0773847
+  23:
+    elevation_deg: 2.45695
+    azimuth_offset_deg: 0.0766299
+  24:
+    elevation_deg: 2.09488
+    azimuth_offset_deg: 0.0741765
+  25:
+    elevation_deg: 1.96829
+    azimuth_offset_deg: -3.13177
+  26:
+    elevation_deg: 1.8528
+    azimuth_offset_deg: 1.29374
+  27:
+    elevation_deg: 1.72906
+    azimuth_offset_deg: 4.4953
+  28:
+    elevation_deg: 1.6063
+    azimuth_offset_deg: -3.13812
+  29:
+    elevation_deg: 1.48411
+    azimuth_offset_deg: 1.29155
+  30:
+    elevation_deg: 1.3567
+    azimuth_offset_deg: 4.50132
+  31:
+    elevation_deg: 1.23758
+    azimuth_offset_deg: -3.14117
+  32:
+    elevation_deg: 1.12114
+    azimuth_offset_deg: 1.2928
+  33:
+    elevation_deg: 0.982151
+    azimuth_offset_deg: 4.4957
+  34:
+    elevation_deg: 0.862727
+    azimuth_offset_deg: -3.15263
+  35:
+    elevation_deg: 0.741254
+    azimuth_offset_deg: 1.28332
+  36:
+    elevation_deg: 0.613937
+    azimuth_offset_deg: 4.49802
+  37:
+    elevation_deg: 0.487563
+    azimuth_offset_deg: -3.15764
+  38:
+    elevation_deg: 0.366067
+    azimuth_offset_deg: 1.28566
+  39:
+    elevation_deg: 0.240517
+    azimuth_offset_deg: 4.49998
+  40:
+    elevation_deg: 0.11601
+    azimuth_offset_deg: -3.16394
+  41:
+    elevation_deg: -0.00876653
+    azimuth_offset_deg: 0.0818663
+  42:
+    elevation_deg: -0.123821
+    azimuth_offset_deg: 2.91039
+  43:
+    elevation_deg: -0.253276
+    azimuth_offset_deg: -1.5437
+  44:
+    elevation_deg: -0.381563
+    azimuth_offset_deg: 0.0791791
+  45:
+    elevation_deg: -0.502585
+    azimuth_offset_deg: 2.91114
+  46:
+    elevation_deg: -0.631057
+    azimuth_offset_deg: -1.5447
+  47:
+    elevation_deg: -0.754123
+    azimuth_offset_deg: 0.0783073
+  48:
+    elevation_deg: -0.871344
+    azimuth_offset_deg: 2.9156
+  49:
+    elevation_deg: -1.00715
+    azimuth_offset_deg: -1.54586
+  50:
+    elevation_deg: -1.1247
+    azimuth_offset_deg: 0.0787819
+  51:
+    elevation_deg: -1.24495
+    azimuth_offset_deg: 2.91634
+  52:
+    elevation_deg: -1.37993
+    azimuth_offset_deg: -1.54587
+  53:
+    elevation_deg: -1.50235
+    azimuth_offset_deg: 0.0763058
+  54:
+    elevation_deg: -1.62084
+    azimuth_offset_deg: 2.91512
+  55:
+    elevation_deg: -1.7537
+    azimuth_offset_deg: -1.55215
+  56:
+    elevation_deg: -1.88343
+    azimuth_offset_deg: 0.0767983
+  57:
+    elevation_deg: -1.99684
+    azimuth_offset_deg: 2.92053
+  58:
+    elevation_deg: -2.12766
+    azimuth_offset_deg: -1.55346
+  59:
+    elevation_deg: -2.24959
+    azimuth_offset_deg: 0.0750316
+  60:
+    elevation_deg: -2.37209
+    azimuth_offset_deg: 2.91896
+  61:
+    elevation_deg: -2.50055
+    azimuth_offset_deg: -1.55544
+  62:
+    elevation_deg: -2.62413
+    azimuth_offset_deg: 0.0723923
+  63:
+    elevation_deg: -2.74889
+    azimuth_offset_deg: 2.92263
+  64:
+    elevation_deg: -2.87755
+    azimuth_offset_deg: -1.55594
+  65:
+    elevation_deg: -3.00315
+    azimuth_offset_deg: 1.29478
+  66:
+    elevation_deg: -3.13077
+    azimuth_offset_deg: 4.53694
+  67:
+    elevation_deg: -3.26323
+    azimuth_offset_deg: -3.1878
+  68:
+    elevation_deg: -3.39056
+    azimuth_offset_deg: 1.28775
+  69:
+    elevation_deg: -3.51106
+    azimuth_offset_deg: 4.52823
+  70:
+    elevation_deg: -3.63645
+    azimuth_offset_deg: -3.19383
+  71:
+    elevation_deg: -3.76284
+    azimuth_offset_deg: 1.28794
+  72:
+    elevation_deg: -3.88185
+    azimuth_offset_deg: 4.53169
+  73:
+    elevation_deg: -4.01126
+    azimuth_offset_deg: -3.19654
+  74:
+    elevation_deg: -4.14146
+    azimuth_offset_deg: 1.28488
+  75:
+    elevation_deg: -4.26014
+    azimuth_offset_deg: 4.53522
+  76:
+    elevation_deg: -4.3818
+    azimuth_offset_deg: -3.20021
+  77:
+    elevation_deg: -4.51717
+    azimuth_offset_deg: 1.28484
+  78:
+    elevation_deg: -4.63856
+    azimuth_offset_deg: 4.53817
+  79:
+    elevation_deg: -4.76239
+    azimuth_offset_deg: -3.20243
+  80:
+    elevation_deg: -4.88795
+    azimuth_offset_deg: 1.28616
+  81:
+    elevation_deg: -5.00976
+    azimuth_offset_deg: 4.54149
+  82:
+    elevation_deg: -5.13915
+    azimuth_offset_deg: -3.20662
+  83:
+    elevation_deg: -5.26743
+    azimuth_offset_deg: 1.28481
+  84:
+    elevation_deg: -5.38422
+    azimuth_offset_deg: 4.5422
+  85:
+    elevation_deg: -5.50971
+    azimuth_offset_deg: -3.21317
+  86:
+    elevation_deg: -5.64446
+    azimuth_offset_deg: 1.28441
+  87:
+    elevation_deg: -5.75957
+    azimuth_offset_deg: 4.54078
+  88:
+    elevation_deg: -5.88436
+    azimuth_offset_deg: -3.21318
+  89:
+    elevation_deg: -6.01266
+    azimuth_offset_deg: 0.0619566
+  90:
+    elevation_deg: -6.38744
+    azimuth_offset_deg: 0.0586049
+  91:
+    elevation_deg: -6.76762
+    azimuth_offset_deg: 0.0567763
+  92:
+    elevation_deg: -7.13767
+    azimuth_offset_deg: 0.0573067
+  93:
+    elevation_deg: -7.52512
+    azimuth_offset_deg: 0.0447852
+  94:
+    elevation_deg: -7.90157
+    azimuth_offset_deg: 0.0436159
+  95:
+    elevation_deg: -8.27454
+    azimuth_offset_deg: 0.0407286
+  96:
+    elevation_deg: -8.6517
+    azimuth_offset_deg: 0.0402076
+  97:
+    elevation_deg: -9.02384
+    azimuth_offset_deg: 1.26988
+  98:
+    elevation_deg: -9.39899
+    azimuth_offset_deg: 1.26922
+  99:
+    elevation_deg: -9.76492
+    azimuth_offset_deg: 1.27025
+  100:
+    elevation_deg: -10.1408
+    azimuth_offset_deg: 1.26838
+  101:
+    elevation_deg: -10.5172
+    azimuth_offset_deg: 1.26863
+  102:
+    elevation_deg: -10.8825
+    azimuth_offset_deg: 1.26893
+  103:
+    elevation_deg: -11.2538
+    azimuth_offset_deg: 1.26618
+  104:
+    elevation_deg: -11.6315
+    azimuth_offset_deg: 1.25573
+  105:
+    elevation_deg: -12.0018
+    azimuth_offset_deg: 0.0239603
+  106:
+    elevation_deg: -12.3731
+    azimuth_offset_deg: 0.0218893
+  107:
+    elevation_deg: -12.7416
+    azimuth_offset_deg: 0.024428
+  108:
+    elevation_deg: -13.1032
+    azimuth_offset_deg: 0.0243421
+  109:
+    elevation_deg: -13.4699
+    azimuth_offset_deg: 0.0323453
+  110:
+    elevation_deg: -13.8353
+    azimuth_offset_deg: 0.032058
+  111:
+    elevation_deg: -14.1894
+    azimuth_offset_deg: 0.0314496
+  112:
+    elevation_deg: -14.5579
+    azimuth_offset_deg: 0.0273827
+  113:
+    elevation_deg: -14.9103
+    azimuth_offset_deg: 1.27153
+  114:
+    elevation_deg: -15.2675
+    azimuth_offset_deg: 1.27482
+  115:
+    elevation_deg: -15.6231
+    azimuth_offset_deg: 1.27108
+  116:
+    elevation_deg: -15.9829
+    azimuth_offset_deg: 1.26318
+  117:
+    elevation_deg: -16.3383
+    azimuth_offset_deg: 1.26165
+  118:
+    elevation_deg: -16.6822
+    azimuth_offset_deg: 1.26097
+  119:
+    elevation_deg: -17.0408
+    azimuth_offset_deg: 1.25817
+  120:
+    elevation_deg: -17.3816
+    azimuth_offset_deg: 1.25731
+  121:
+    elevation_deg: -17.7418
+    azimuth_offset_deg: 0.0284774
+  122:
+    elevation_deg: -18.4305
+    azimuth_offset_deg: 0.0252884
+  123:
+    elevation_deg: -19.0987
+    azimuth_offset_deg: 0.0189759
+  124:
+    elevation_deg: -19.7573
+    azimuth_offset_deg: 0.0135614
+  125:
+    elevation_deg: -20.4171
+    azimuth_offset_deg: 1.25352
+  126:
+    elevation_deg: -21.7059
+    azimuth_offset_deg: 1.23387
+  127:
+    elevation_deg: -23.0882
+    azimuth_offset_deg: 0.0104013
+  128:
+    elevation_deg: -24.7967
+    azimuth_offset_deg: 0.00726012

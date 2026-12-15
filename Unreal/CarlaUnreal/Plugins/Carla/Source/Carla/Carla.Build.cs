@@ -147,6 +147,14 @@ public class Carla :
       
     PublicIncludePaths.Add(ModuleDirectory);
 
+    // The Linux TGL SDK opens its library, calibration and YAML files by path.
+    if (Target.Platform == UnrealTargetPlatform.Linux)
+    {
+      string TglRoot = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../ThirdParty/TGL"));
+      foreach (string FilePath in Directory.GetFiles(TglRoot, "*", SearchOption.AllDirectories))
+        RuntimeDependencies.Add(FilePath, StagedFileType.NonUFS);
+    }
+
     if (EnableOSM2ODR)
     {
       // @TODO
