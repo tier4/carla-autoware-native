@@ -446,6 +446,11 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     return;  // the primary server publishes
   }
   FAutowareObjectsSensorState &S = *State;
+  if (S.Topics.ground_truth_objects.empty() && S.Topics.object_visibility.empty() &&
+      S.Topics.detected_objects.empty())
+  {
+    return;  // every output off: the sensor does nothing (and counts no returns)
+  }
   const double Now = Episode.GetElapsedGameTime();
   const uint64 Frame = GFrameCounter;
   IRGLBackend *Backend = FRGLBackendRegistry::Get();
