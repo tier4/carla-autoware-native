@@ -44,6 +44,7 @@
 #endif
 #include <util/enable-ue4-macros.h>
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -126,7 +127,8 @@ struct FAutowareObjectsSensorState
   TMap<uint32, uint8> LabelCache;
   std::deque<FFrameSample> Snapshots;
   TArray<FLidarSource> Lidars;
-  std::map<uint64, std::vector<ao::LidarCapture>> Captures;
+  // Newest capture of each lidar not yet used by a sample.
+  std::map<const ARGLLidar *, ao::LidarCapture> Pending;
   double NextLidarRefresh = -1.0;
   double NextSampleTime = -1.0;
   double LastSampleTime = -1.0;
@@ -653,36 +655,62 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       {
         C.hits.emplace(KV.Key, KV.Value);
       }
-      S.Captures[Hits.Frame].push_back(std::move(C));
+      auto Old = S.Pending.find(Lidar);
+      if (Old != S.Pending.end())
+      {
+        ++S.DroppedCaptures;  // a lidar faster than the sample period: keep its newest capture
+      }
+      S.Pending[Lidar] = std::move(C);
+    }
+    for (auto It = S.Pending.begin(); It != S.Pending.end();)
+    {
+      const bool bAlive = S.Lidars.ContainsByPredicate([&It](const FLidarSource &L) { return L.Lidar.Get() == It->first; });
+      It = bAlive ? std::next(It) : S.Pending.erase(It);
     }
   }
 
-  // ---- which frames to sample ----
+  // ---- whether to sample, and which frame ----
+  // With LiDAR visibility a sample takes each lidar's newest capture: once every
+  // lidar has delivered one since the last sample (the lidars may capture in
+  // different frames), at the frame of the latest of them, whose poses the
+  // counts belong to (a lidar that captured a frame earlier counts the same
+  // actors). If some lidar has not delivered for 1.5 sample periods the sample
+  // goes ahead without it (lidars_counted < lidars_expected; objects get
+  // NO_CAPTURE when no lidar delivered).
   const double Eps = 1.0e-4;
   std::vector<uint64> ToSample;
+  std::vector<ao::LidarCapture> Captures;
   if (LidarCount > 0)
   {
-    // Sample the frames the LiDARs captured. A capture of this frame may come
-    // from a LiDAR that ticks after this sensor: wait for all of them, or one
-    // frame.
-    for (auto It = S.Captures.begin(); It != S.Captures.end();)
+    const bool bAll = static_cast<int32>(S.Pending.size()) >= LidarCount;
+    const bool bTimeout = S.LastSampleTime < 0.0 || Now - S.LastSampleTime >= 1.5 * FMath::Max(S.SamplePeriod, 0.05);
+    uint64 Latest = 0u;
+    for (const auto &KV : S.Pending)
     {
-      const uint64 CaptureFrame = It->first;
-      const bool bComplete = CaptureFrame < Frame || static_cast<int32>(It->second.size()) >= LidarCount;
-      if (!bComplete)
-      {
-        ++It;
-        continue;
-      }
-      ToSample.push_back(CaptureFrame);
-      ++It;
+      Latest = std::max<uint64>(Latest, static_cast<uint64>(KV.second.frame));
     }
-    // LiDARs present but no capture for a while (e.g. none counts yet):
-    // sample this frame without captures (NoCapture) to keep the ground truth.
-    if (ToSample.empty() && S.Captures.empty() && Now >= S.NextSampleTime - Eps &&
-        (S.LastSampleTime < 0.0 || Now - S.LastSampleTime > 2.0 * FMath::Max(S.SamplePeriod, 0.05)))
+    const uint64 Candidate = S.Pending.empty() ? Frame : Latest;
+    double CandidateTime = -1.0;
+    for (const FFrameSample &F : S.Snapshots)
     {
-      ToSample.push_back(Frame);
+      if (F.Frame == Candidate)
+      {
+        CandidateTime = F.SimTime;
+      }
+    }
+    if ((bAll || bTimeout) && CandidateTime >= 0.0 && CandidateTime >= S.NextSampleTime - Eps)
+    {
+      ToSample.push_back(Candidate);
+      for (auto &KV : S.Pending)
+      {
+        Captures.push_back(std::move(KV.second));
+      }
+      S.Pending.clear();
+    }
+    else if (bAll && CandidateTime < 0.0)
+    {
+      S.DroppedCaptures += S.Pending.size();  // older than the snapshot ring
+      S.Pending.clear();
     }
   }
   else if (Now >= S.NextSampleTime - Eps)
@@ -692,12 +720,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
 
   for (const uint64 SampleFrame : ToSample)
   {
-    std::vector<ao::LidarCapture> Captures;
-    if (auto It = S.Captures.find(SampleFrame); It != S.Captures.end())
-    {
-      Captures = std::move(It->second);
-      S.Captures.erase(It);
-    }
     const FFrameSample *Snapshot = nullptr;
     for (const FFrameSample &F : S.Snapshots)
     {
@@ -708,12 +730,8 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     }
     if (Snapshot == nullptr)
     {
-      ++S.DroppedCaptures;  // older than the snapshot ring
+      ++S.DroppedCaptures;
       continue;
-    }
-    if (Snapshot->SimTime < S.NextSampleTime - Eps)
-    {
-      continue;  // LiDARs faster than the sample period: skip this capture
     }
     ++S.SampleIndex;
     S.LastSampleTime = Snapshot->SimTime;
@@ -741,7 +759,11 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     SetStamp(Detected.header, Snapshot->StampSec, Snapshot->StampNsec);
     if (!Captures.empty())
     {
-      const double T = Captures.front().scene_time;
+      double T = Captures.front().scene_time;
+      for (const auto &C : Captures)
+      {
+        T = FMath::Max(T, C.scene_time);
+      }
       Visibility.capture_stamp.sec = static_cast<int32_t>(std::floor(T));
       Visibility.capture_stamp.nanosec = static_cast<uint32_t>(std::llround((T - std::floor(T)) * 1.0e9) % 1000000000ll);
     }
@@ -869,12 +891,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       S.DetectedQueue.Push(Snapshot->SimTime, std::move(Detected));
     }
     S.GroundTruthQueue.Push(Snapshot->SimTime, std::make_pair(std::move(GroundTruth), std::move(Visibility)));
-  }
-  // A capture of a frame older than every snapshot can never be sampled.
-  while (!S.Captures.empty() && !S.Snapshots.empty() && S.Captures.begin()->first < S.Snapshots.front().Frame)
-  {
-    ++S.DroppedCaptures;
-    S.Captures.erase(S.Captures.begin());
   }
 
   // ---- publish what is due ----

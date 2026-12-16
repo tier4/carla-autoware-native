@@ -136,10 +136,13 @@ other objects. Detected objects have `orientation_availability` `SIGN_UNKNOWN` (
   `/clock` and every other output of that frame, also in `-ros2-stamp-clock=wall` mode). A publishing
   delay postpones the publication, not the stamp, so Autoware's delay compensation sees the true
   sample time.
-- With LiDAR visibility, samples are taken at the frames the lidars captured, so the counts and the
-  poses belong to the same frame. A lidar that ticks after this sensor in a frame delivers its capture
-  one frame later: the sample is then published one frame (one `fixed_delta_seconds`) late, with its own
-  stamp.
+- With LiDAR visibility, a sample takes each lidar's newest capture once every lidar has delivered one
+  since the previous sample, and uses the poses of the frame of the latest of them (lidars may capture
+  in different frames; each counts the same actors). The counts therefore belong to the poses of the
+  sample's frame, or of a frame up to one lidar period earlier. A lidar that ticks after this sensor
+  delivers its capture in the next frame, so the sample can be published one frame late, with its own
+  stamp. A lidar that delivers nothing for 1.5 sample periods is left out of that sample
+  (`lidars_counted` < `lidars_expected`; with no lidar at all the objects are `NO_CAPTURE`).
 
 ## Operating with and without simulated LiDARs
 
@@ -159,4 +162,4 @@ Autoware without its own detection on that topic.
   at the spawn pose and do not follow the walking pose.
 - Level-placed vehicles and walkers that are not registered actors (static meshes) are not published.
 - Lidar visibility needs the RGL scene to hold the object: see the RGL scene notes in
-  `Docs/rgl/object_visibility.md` (skeletal mesh budget, scene sync).
+  `Docs/rgl/object_hits.md` (skeletal mesh budget, scene sync).
