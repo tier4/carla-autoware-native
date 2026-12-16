@@ -633,3 +633,20 @@ Both counts include the entries of components that have been removed since they 
 queued; such an entry is dropped when the queue reaches it.
 
 The WP non-Static queue is separate: `wp_pending` is its current job count and `wp_queue_age_max_s` the current oldest pending creation age in sim seconds. `wp_check_n`, `wp_check_instances`, `wp_check_ms`, `wp_entity_added`, `wp_entity_removed` and `wp_entity_ms` accumulate since the previous sync log line; `wp_check_max_ms` is the largest single check in that interval. `wp_inrange_added`/`wp_inrange_ms` describe only this Update's adds of parts already inside some sensor's raw range when the queue was built, including upload and the first API wait. `wp_sync_bound_s`/`wp_create_latency_s`/`wp_margin_m` describe this sync's horizon; `wp_violations` counts violations since the previous line, while `wp_deadline_syncs` is cumulative. `wp_promoted` is the current promoted-candidate count. `wp_entities_total` counts regular + all ISM instances + live skeletal entities (excluding synthetic ground); `wp_nonstatic_registered` counts regular/ISM non-Static entities including Stationary, excluding skeletal. The old `entities` key remains the regular entity-map count. Audit `missing_wp_culled_in_range` counts known WP candidates missing within raw range, including pending jobs; it is not a Static mesh creation queue count.
+
+## Object-level returns (tier4)
+
+An RGL lidar can count its returns per CARLA actor for a ground-truth sensor. Every RGL entity carries its CARLA
+actor's id (`rgl_entity_set_id`, set once when the entity is created). A lidar for which
+`IRGLBackend::SetObjectHitCounting` was called counts the points it emits, with its rays and its UDP and ROS 2
+outputs unchanged. A lidar spawned with `rgl_visibility_only=true` traces only a fixed subset of its rays, has no
+output and only counts. Details, semantics and validation: [Docs/rgl/object_hits.md](Docs/rgl/object_hits.md).
+
+| Setting | Default | Effect |
+|---|---|---|
+| `rgl_visibility_only` | `false` | Visibility-only lidar (attribute). |
+| `rgl_visibility_ray_ratio` | `0.1` | Share of the rays it traces (attribute). |
+| `rgl_visibility_sampling` | `lattice` | `lattice`, `azimuth` or `channel` (attribute). |
+| `rgl.SkeletalMesh.MaxEntitiesWhenCounting` | 256 | Cap of the skeletal budget while a lidar counts. |
+| `rgl.Debug.ObjectHitsDumpDir` | empty | One JSON line per counted capture. |
+| `rgl.Debug.ObjectHitsCountAll` | 0 | 1 = every RGL lidar counts. |

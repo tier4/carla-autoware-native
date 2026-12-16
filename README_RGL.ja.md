@@ -609,3 +609,20 @@ Update が `rgl.Scene.MaxIsmInstanceChangesPerUpdate` の上限の内で順に�
 queue がそこに届いたときに捨てる。
 
 WP の非 Static queue は別である。`wp_pending` は現在の job 数、`wp_queue_age_max_s` は現在待つ作成の最長 age (sim 秒)。`wp_check_n`・`wp_check_instances`・`wp_check_ms`・`wp_entity_added`・`wp_entity_removed`・`wp_entity_ms` は前の sync log 行からの合計で、`wp_check_max_ms` は同区間の単一確認の最大時間である。`wp_inrange_added`/`wp_inrange_ms` は、queue を作った時点でどれかのセンサーの生の range 内にあった部品の、この Update だけの追加で、upload と最初の API 待ちも含む。`wp_sync_bound_s`/`wp_create_latency_s`/`wp_margin_m` は今回の sync の horizon、`wp_violations` は前の行からの violation 数、`wp_deadline_syncs` は累積である。`wp_promoted` は現在の昇格済み候補数。`wp_entities_total` は regular + 全 ISM instance + live skeletal の合計 (synthetic ground を除外)、`wp_nonstatic_registered` は Stationary を含む regular/ISM の非 Static 数 (skeletal を除外) である。従来の `entities` key は regular の entity map の件数のまま。audit の `missing_wp_culled_in_range` は pending 中も含め、既知の WP 候補が生の range 内で未登録の数であり、Static mesh の作成 queue の件数ではない。
+
+## 物体ごとの点数 (tier4)
+
+RGL の LiDAR は、ground truth のセンサーのために、自分の点を CARLA の actor ごとに数えられる。RGL の entity には
+すべて、その CARLA の actor の id が付く (`rgl_entity_set_id`、entity を作るときに 1 回だけ設定する)。
+`IRGLBackend::SetObjectHitCounting` を呼んだ LiDAR は、自分が出す点を数える。レイと UDP・ROS 2 の出力は変わらない。
+`rgl_visibility_only=true` でスポーンした LiDAR は、決まったレイの部分集合だけを追跡し、出力を持たず、数えるだけである。
+詳細・意味・検証: [Docs/rgl/object_hits.md](Docs/rgl/object_hits.md)。
+
+| 設定 | 既定 | 効果 |
+|---|---|---|
+| `rgl_visibility_only` | `false` | 可視性専用の LiDAR (属性)。 |
+| `rgl_visibility_ray_ratio` | `0.1` | 追跡するレイの割合 (属性)。 |
+| `rgl_visibility_sampling` | `lattice` | `lattice`・`azimuth`・`channel` (属性)。 |
+| `rgl.SkeletalMesh.MaxEntitiesWhenCounting` | 256 | LiDAR が数えている間の skeletal の上限。 |
+| `rgl.Debug.ObjectHitsDumpDir` | 空 | 数えたキャプチャごとに JSON を 1 行。 |
+| `rgl.Debug.ObjectHitsCountAll` | 0 | 1 = すべての RGL LiDAR が数える。 |
