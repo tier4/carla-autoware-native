@@ -43,9 +43,8 @@ UDP and ROS 2 outputs carry. The rays, the outputs and their timing do not chang
 re-validation of the graph when the branch is attached, which RGL triggers for any new node.
 
 After each graph run the entity ids are read back (4 bytes per hit) and counted on the CPU. The readback is lazy: it
-happens at the session's next `Tick`, or in `GetObjectHits` if that is called first. In `velocity_distortion` mode
-the graph has already finished by the end of the lidar's tick, so `GetObjectHits` never waits. In `firing` mode it
-waits for the lidar's graph if that graph is still running.
+happens at the session's next `Tick`, or in `GetObjectHits` if that is called first; `GetObjectHits` waits for the
+lidar's graph if that graph is still running.
 
 The readback is independent of whether a client listens (`bNeedResults`). With counting off, the graph is the
 original one (checked byte for byte, see [Validation](#validation)).
@@ -56,7 +55,7 @@ original one (checked byte for byte, see [Validation](#validation)).
 |---|---|
 | `Source` | `FullResolution` or `Lightweight` |
 | `Frame` | `GFrameCounter` of the frame the capture ran in; every lidar ticking in that frame reports the same value |
-| `SceneTimeSeconds` | simulation time of that frame (`UCarlaEpisode::GetElapsedGameTime`), i.e. the object poses the rays hit. With `velocity_distortion` this is the frame time, not the shifted scan time: objects stay at their frame-T pose |
+| `SceneTimeSeconds` | simulation time of that frame (`UCarlaEpisode::GetElapsedGameTime`), i.e. the object poses the rays hit. |
 | `RaysCast`, `RaysFullPattern` | rays traced for this capture, and rays of the lidar's full pattern (equal for full resolution) |
 | `TotalHits` | returns of the capture |
 | `UnattributedHits` | returns on entities without an object id (map, unregistered actors) |
@@ -71,8 +70,7 @@ What is counted:
   counted.
 * **Dual return** modes (which need beam divergence; without it CARLA falls back to single return) yield two points
   per beam that hits. Both are counted, even when they are the same surface.
-* `velocity_distortion` lidars ignore their own vehicle, which therefore gets 0. `firing` lidars can hit their own
-  vehicle outside the self-cutout radius; those hits are counted under the ego's id.
+* A lidar can hit its own vehicle outside the self-cutout radius; those hits are counted under the ego's id.
 * Counts are taken before any Autoware-side filtering (crop box, nebula ranges).
 
 Multi-lidar: each session counts its own captures. `GetObjectHits` returns the session's latest counted capture.
@@ -89,11 +87,11 @@ Callers aggregate across lidars by `Frame` and `SceneTimeSeconds`.
 | `rgl_visibility_sampling` | `lattice` | `lattice`, `azimuth` or `channel` |
 
 A visibility-only lidar keeps everything a normal one does: the full ray pattern generation (computed once at the
-first tick, from which the subset is taken once), pose, mount, per-ray ranges, ray mask, ego ignore
-(`configure_id`), self cutout and velocity distortion. It also keeps the scene updated like a normal RGL lidar, which
+first tick, from which the subset is taken once), pose, mount, per-ray ranges, ray mask and self
+cutout. It also keeps the scene updated like a normal RGL lidar, which
 matters when it is the only RGL sensor.
 
-Its graph is minimal: `rays -> range -> [time offsets] -> rays transform -> raytrace -> compact(IS_HIT) ->
+Its graph is minimal: `rays -> range -> rays transform -> raytrace -> compact(IS_HIT) ->
 yield(ENTITY_ID)`. It has no noise, no ring ids, no point cloud, no UDP or ROS 2 output, sends nothing to clients and
 draws nothing. Return mode and beam divergence are mirrored, so beam divergence costs as much as on a normal lidar.
 
@@ -137,8 +135,8 @@ The realized ratio is `RaysCast / RaysFullPattern`, printed once per lidar
 
 ## Validation
 
-The validation is in `analysis/rgl_benchmarks/` of the workspace (OdaibaPerception, J6 Gen2 with its 8 lidars, UDP,
-`velocity_distortion`, 20 NPCs, noise off). Two runs, counting off and on, gave:
+Validated on `OdaibaPerception` with a vehicle carrying 8 RGL lidars (Hesai models, UDP output), 20 NPCs and noise
+off. Two runs, counting off and on, gave:
 
 * the same UDP data blocks for 120/120 captures,
 * the same point clouds (the hit dump) for 280/280 captures,
@@ -148,7 +146,23 @@ The validation is in `analysis/rgl_benchmarks/` of the workspace (OdaibaPercepti
 Per actor, the counts match the points inside each actor's box. The box count is 0-20 % higher, from ground points
 under the vehicle.
 
+## Cost
+
+Measured on `OdaibaPerception` with the same 8 lidars, 40 NPCs and sync at 20 Hz, on an RTX PRO 6000 shared with other
+GPU loads (indicative only):
+
+* Full-resolution counting on the 8 lidars costs about 1.6 ms per lidar frame (44.6 to 46.2 ms) and 310 MiB of
+  GPU memory.
+* 8 visibility-only lidars at ratio 0.1 take 13.2 ms per lidar frame, against 34.0 ms for 8 full-resolution lidars
+  with their outputs off and 3.8 ms without any lidar.
+* A requested sync costs one full scan, 3.5-4.7 ms on Odaiba.
+* The skeletal budget raise with 150 NPCs in range took the lidar frame from 52 to 84 ms and used 1.8 GB more
+  (87 more skeletal entities).
+
 ## Calibration
 
-See `analysis/rgl_lightweight_calibration/README.md` of the workspace. Its recommendation is `lattice`, with the
-estimator `hits * RaysFullPattern / RaysCast`.
+Visibility-only counts were compared with full-resolution counts of the same frames (12,739 object samples with at least
+one full-resolution return, 8 lidars, ratio 0.1). With `lattice`, the estimator `hits * RaysFullPattern / RaysCast` is
+unbiased (median absolute error 2.2 %), and an object with 1-4, 5-9, 10-19 or 20-49 full-resolution returns gets no
+lightweight return in 73 %, 44 %, 26 % and 4 % of the samples. `lattice` was better than `azimuth` and `channel` at
+every ratio. Use 0.2 when small or distant objects (pedestrians beyond about 40 m) matter.
