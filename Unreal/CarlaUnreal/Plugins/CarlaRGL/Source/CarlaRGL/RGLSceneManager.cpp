@@ -41,6 +41,13 @@
 #include "WorldPartition/HLOD/HLODActor.h"
 #include <util/ue-header-guard-end.h>
 
+// tier4: CARLA actor ids of the object-level returns
+#include "Carla/RGL/RGLActorLookup.h"
+#include "RGLObjectHits.h"
+
+#include <algorithm>
+#include <array>
+
 #include <util/disable-ue4-macros.h>
 #include <carla/Logging.h>
 #include <util/enable-ue4-macros.h>
@@ -70,6 +77,13 @@ static TAutoConsoleVariable<int32> CVarRGLSkeletalMaxEntities(TEXT("rgl.Skeletal
          "so a 350k-vertex LOD0 vehicle costs ~8 MB; lower this (or raise MinLOD) on VRAM-tight setups."), ECVF_Default);
 static TAutoConsoleVariable<int32> CVarRGLSkeletalMinLOD(TEXT("rgl.SkeletalMesh.MinLOD"), 0,
     TEXT("Lowest LOD index the extractor may use; raise to trade fidelity for VRAM/skinning cost."), ECVF_Default);
+// tier4: while some RGL sensor counts object hits, the budget grows so that every skeletal component of a CARLA actor
+// (vehicle, walker) within a counting sensor's range is in the scene, up to this cap.
+static TAutoConsoleVariable<int32> CVarRGLSkeletalMaxEntitiesWhenCounting(TEXT("rgl.SkeletalMesh.MaxEntitiesWhenCounting"), 256,
+    TEXT("Cap of the skeletal budget while an RGL sensor counts object hits (IRGLBackend::SetObjectHitCounting or a "
+         "visibility-only lidar): the budget becomes max(rgl.SkeletalMesh.MaxEntities, n) where n covers every ranked "
+         "skeletal component of a CARLA actor within a counting sensor's range, at most this value. "
+         "<= rgl.SkeletalMesh.MaxEntities disables the raise."), ECVF_Default);
 #if !UE_BUILD_SHIPPING
 static TAutoConsoleVariable<int32> CVarRGLSkeletalDebugForceApiUnavailable(TEXT("rgl.SkeletalMesh.Debug.ForceApiUnavailable"), 0,
     TEXT("Test only: pretend the RGL skeleton API did not resolve."), ECVF_Default);
@@ -112,6 +126,11 @@ static void ApplySkeletalCommandLineOverrides()
     {
         CVarRGLSkeletalMinLOD->Set(V, ECVF_SetByCommandline);
         UE_LOG(LogCarlaRGL, Warning, TEXT("RGLSceneManager[skeletal] command line: MinLOD=%d"), V);
+    }
+    if (FParse::Value(FCommandLine::Get(), TEXT("-rgl-skeletal-mesh-max-entities-when-counting="), V))
+    {
+        CVarRGLSkeletalMaxEntitiesWhenCounting->Set(V, ECVF_SetByCommandline);
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGLSceneManager[skeletal] command line: MaxEntitiesWhenCounting=%d"), V);
     }
 }
 
@@ -190,6 +209,15 @@ static TAutoConsoleVariable<FString> CVarRGLDebugHitDumpDir(TEXT("rgl.Debug.HitD
     ECVF_Default);
 static TAutoConsoleVariable<int32> CVarRGLDebugHitDumpEvery(TEXT("rgl.Debug.HitDumpEvery"), 10,
     TEXT("Debug: with rgl.Debug.HitDumpDir set, dump each sensor's first scan and then every N-th one."), ECVF_Default);
+
+// ---- tier4: object-level returns (debug and test switches) ----
+static TAutoConsoleVariable<FString> CVarRGLDebugObjectHitsDumpDir(TEXT("rgl.Debug.ObjectHitsDumpDir"), TEXT(""),
+    TEXT("Debug: directory that receives object_hits_<pid>.jsonl, one JSON line per counted capture of an RGL lidar "
+         "(sensor, source, frame, scene_time, rays_cast, rays_full, total, unattributed, emitted, hits by CARLA actor "
+         "id). Empty = off."), ECVF_Default);
+static TAutoConsoleVariable<int32> CVarRGLDebugObjectHitsCountAll(TEXT("rgl.Debug.ObjectHitsCountAll"), 0,
+    TEXT("Debug: 1 = every RGL lidar session counts its object hits, as if IRGLBackend::SetObjectHitCounting(true) had "
+         "been called for it (0 again turns off the counting it turned on)."), ECVF_Default);
 
 // Scene telemetry: one grep-friendly key=value line. RGLLog::Info is compiled out in Shipping (RGLLog.h),
 // and the packaged Shipping server is what the E2E runs, so Shipping prints the same line to stderr
@@ -376,6 +404,15 @@ void FRGLSceneManager::ApplySceneSwitches(const TCHAR* CommandLine, EConsoleVari
     if (FParse::Value(CommandLine, TEXT("-rgl-debug-hit-dump-every="), I))
     {
         CVarRGLDebugHitDumpEvery->Set(I, SetBy);
+    }
+    // tier4: object-level returns
+    if (FParse::Value(CommandLine, TEXT("-rgl-debug-object-hits-dump="), S))
+    {
+        CVarRGLDebugObjectHitsDumpDir->Set(*S, SetBy);
+    }
+    if (FParse::Value(CommandLine, TEXT("-rgl-debug-object-hits-count-all="), I))
+    {
+        CVarRGLDebugObjectHitsCountAll->Set(I, SetBy);
     }
     if (FParse::Value(CommandLine, TEXT("-rgl-scene-sync-clock="), I))
     {
@@ -617,6 +654,12 @@ void FRGLSceneManager::DestroyInstance(UWorld* World)
     }
 }
 
+FRGLSceneManager* FRGLSceneManager::FindInstance(UWorld* World)
+{
+    FRGLSceneManager** Found = World ? Instances.Find(World) : nullptr;
+    return (Found && *Found && IsValid(World)) ? *Found : nullptr;
+}
+
 void FRGLSceneManager::DestroyAllInstances()
 {
     for (auto& Pair : Instances) delete Pair.Value;
@@ -708,9 +751,12 @@ void FRGLSceneManager::UpdateStep(UWorld* World, double SimulationTime)
         WpCheckContracts(World, bWpDeadline, bWpReset, bWpJump);
     }
     bWpSyncDiscontinuous = bNewSensor || bWpJump;
-    const bool bShouldSync = bTimeDue || bNewSensor || bMoved || bLevel || bWpDeadline || bWpReset;
-    const TCHAR* Trigger = bNewSensor ? TEXT("init") : (bLevel ? TEXT("level") : (bMoved ? TEXT("distance") :
-        (bTimeDue ? TEXT("time") : (bWpReset ? TEXT("wp_reset") : TEXT("wp_deadline")))));
+    // tier4: RequestSync (e.g. a ground truth sensor that saw actors spawn) syncs at once.
+    const bool bRequested = bSyncRequested;
+    bSyncRequested = false;
+    const bool bShouldSync = bTimeDue || bNewSensor || bMoved || bLevel || bWpDeadline || bWpReset || bRequested;
+    const TCHAR* Trigger = bNewSensor ? TEXT("init") : (bRequested ? TEXT("request") : (bLevel ? TEXT("level") :
+        (bMoved ? TEXT("distance") : (bTimeDue ? TEXT("time") : (bWpReset ? TEXT("wp_reset") : TEXT("wp_deadline"))))));
 
     const double StepStartSeconds = FPlatformTime::Seconds();
     FSceneSyncStats SyncStats;
@@ -721,6 +767,8 @@ void FRGLSceneManager::UpdateStep(UWorld* World, double SimulationTime)
         // wait_ms=: the first RGL call from here to elapsed_ms is timed (nothing is called, reordered or added for it).
         WaitProbe.Arm();
         SyncWorldComponents(World, SyncStats);
+        // tier4: entities created before their actor was registered get its object id now.
+        RefreshObjectIds(/*bForce=*/false);
         TimeSinceLastSync = 0.0f;
         LastSyncSimTime = CurrentSimTime;
         for (auto& Pair : RegisteredSensors)
@@ -2091,6 +2139,9 @@ bool FRGLSceneManager::RegisterComponent(UStaticMeshComponent* Component)
                ErrMsg ? *FString(UTF8_TO_TCHAR(ErrMsg)) : TEXT("unknown"));
         return false;
     }
+    // tier4: the CARLA actor's object id (a refused id leaves RGL's default id; the entity stays)
+    int32 ObjectId = ObjectIdForOwner(Component->GetOwner());
+    if (!ApplyObjectId(Entity, ObjectId)) ObjectId = 0;
 
     // Set initial transform
     const FTransform WorldTransform = Component->GetComponentTransform();
@@ -2121,6 +2172,7 @@ bool FRGLSceneManager::RegisterComponent(UStaticMeshComponent* Component)
     Info.bIsStatic = (Component->Mobility == EComponentMobility::Static);
     Info.bTransformInitialized = true;
     Info.LastTransform = WorldTransform;
+    Info.ObjectId = ObjectId;
     EntityMap.Add(Component, Info);
 
     return true;
@@ -2218,6 +2270,7 @@ bool FRGLSceneManager::RegisterISMComponent(UInstancedStaticMeshComponent* Compo
     Group.RegisteredMask.Init(false, NumInstances);
 
     int32 SuccessCount = 0;
+    Group.ObjectId = ObjectIdForOwner(Component->GetOwner());      // tier4: shared by all instances
     for (int32 k = 0; k < Chosen.Num(); ++k)
     {
         rgl_entity_t Entity = nullptr;
@@ -2230,6 +2283,8 @@ bool FRGLSceneManager::RegisterISMComponent(UInstancedStaticMeshComponent* Compo
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(ChosenTransforms[k]);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
 
+        // tier4: a refused id leaves this instance with RGL's default id (counted as unattributed)
+        ApplyObjectId(Entity, Group.ObjectId);
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(Chosen[k]);
         Group.InstanceWorldTransforms.Add(ChosenTransforms[k]);
@@ -2878,6 +2933,7 @@ bool FRGLSceneManager::ReevaluateIsmGroup(UInstancedStaticMeshComponent* Compone
         }
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+        ApplyObjectId(Entity, Group.ObjectId);   // tier4
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(i);
         Group.InstanceWorldTransforms.Add(InstanceTransform);
@@ -3676,6 +3732,9 @@ bool FRGLSceneManager::WpAddInstance(UInstancedStaticMeshComponent* Comp, int32 
     }
     rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
     RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+    // tier4: the group's object id (a new group resolves its owner once)
+    const int32 ObjectId = Group ? Group->ObjectId : ObjectIdForOwner(Comp->GetOwner());
+    ApplyObjectId(Entity, ObjectId);
     if (!Group)
     {
         FISMCEntityGroup NewGroup;
@@ -3683,6 +3742,7 @@ bool FRGLSceneManager::WpAddInstance(UInstancedStaticMeshComponent* Comp, int32 
         NewGroup.MeshKey = MeshKey;
         NewGroup.OriginalInstanceCount = NumInstances;
         NewGroup.RegisteredMask.Init(false, NumInstances);
+        NewGroup.ObjectId = ObjectId;
         Group = &ISMCEntityMap.Add(Comp, MoveTemp(NewGroup));
     }
     Group->Entities.Add(Entity);
@@ -4057,6 +4117,347 @@ void FRGLSceneManager::RglDestroyChecked(rgl_status_t Status, const TCHAR* Api)
     }
 }
 
+// ============================================================================
+// tier4: object ids (object-level returns; see GetObjectIdTable)
+// ============================================================================
+
+namespace
+{
+/// Walks Start's attachment and ownership ancestors (each actor once, at most 16), breadth first, and returns the first
+/// non-zero Find result.
+template <typename Parents, typename Lookup>
+int32 FindInAncestors(AActor* Start, Parents GetParents, Lookup Find)
+{
+    if (!Start) return 0;
+    std::array<AActor*, 16> Pending{};
+    std::size_t Count = 0;
+    Pending[Count++] = Start;
+    for (std::size_t I = 0; I < Count; ++I)
+    {
+        if (const int32 Id = Find(Pending[I])) return Id;
+        for (AActor* Parent : GetParents(Pending[I]))
+            if (Parent && Count < Pending.size() &&
+                std::find(Pending.begin(), Pending.begin() + Count, Parent) == Pending.begin() + Count)
+                Pending[Count++] = Parent;
+    }
+    return 0;
+}
+}  // namespace
+
+bool FRGLSceneManager::IsObjectIdApiAvailable()
+{
+    return RGLDynLoader::IsEntityIdApiAvailable();
+}
+
+bool FRGLSceneManager::ResolveCarlaActorId(AActor* Owner, uint32& OutId) const
+{
+    OutId = 0;
+    if (!Owner)
+    {
+        return false;
+    }
+    const UWorld* World = BoundWorld.Get();
+    // Attachment parent and owner of each actor, breadth first, bounded; Find returns 1 when found (OutId may be 0).
+    const int32 Found = FindInAncestors(Owner,
+        [](AActor* Actor) {
+            return IsValid(Actor)
+                ? std::array<AActor*, 2>{{Actor->GetAttachParentActor(), Actor->GetOwner()}}
+                : std::array<AActor*, 2>{{nullptr, nullptr}};
+        },
+        [this, World, &OutId](AActor* Actor) -> int32 {
+            if (!IsValid(Actor)) return 0;
+#if !UE_BUILD_SHIPPING
+            if (ActorIdResolver_ForTest)
+            {
+                uint32 Id = 0;
+                if (!ActorIdResolver_ForTest(Actor, Id)) return 0;
+                OutId = Id;
+                return 1;
+            }
+#endif
+            uint32 Id = 0;
+            if (!RGLActorLookup::FindActorId(World, Actor, Id)) return 0;
+            OutId = Id;
+            return 1;
+        });
+    return Found != 0;
+}
+
+int32 FRGLSceneManager::ObjectIdForOwner(AActor* Owner)
+{
+    if (!Owner || !IsObjectIdApiAvailable())
+    {
+        return 0;
+    }
+    uint32 CarlaId = 0;
+    if (!ResolveCarlaActorId(Owner, CarlaId))
+    {
+        OwnersWithoutObjectId.Add(FObjectKey(Owner));   // RefreshObjectIds tags its entities once it is registered
+        return 0;
+    }
+    if (const int32* Existing = ObjectIdByCarlaId.Find(CarlaId))
+    {
+        return *Existing;
+    }
+    if (CarlaIdByObjectId.Num() == 0)
+    {
+        CarlaIdByObjectId.Add(0u);   // object id 0 is RGL's non-hit id; never given out
+    }
+    if (CarlaIdByObjectId.Num() > RGLObjectHits::MaxObjectId)
+    {
+        return 0;   // RGL's id range is exhausted (2^28 - 2 actors): later actors stay unattributed
+    }
+    const int32 NewId = CarlaIdByObjectId.Add(CarlaId);
+    ObjectIdByCarlaId.Add(CarlaId, NewId);
+    return NewId;
+}
+
+bool FRGLSceneManager::ApplyObjectId(rgl_entity_t Entity, int32 ObjectId)
+{
+    if (!Entity || ObjectId <= 0)
+    {
+        return true;
+    }
+    const rgl_status_t Status = rgl_entity_set_id(Entity, ObjectId);
+    if (Status != RGL_SUCCESS)
+    {
+        if (!bObjectIdFailureLogged)
+        {
+            bObjectIdFailureLogged = true;
+            const char* Err = nullptr;
+            rgl_get_last_error_string(&Err);
+            EmitSceneLine(FString::Printf(TEXT("rgl_object_id_failed object_id=%d error=%s"), ObjectId,
+                Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown")));
+        }
+        return false;
+    }
+    return true;
+}
+
+void FRGLSceneManager::RefreshObjectIds(bool bForce)
+{
+    if (!IsObjectIdApiAvailable() || OwnersWithoutObjectId.Num() == 0)
+    {
+        return;
+    }
+    // Owners whose CARLA actor may have been registered since their entities were made: the registry's actors not seen
+    // before and the actors attached to them. Looked at when the registry changed size, or every 10th sync.
+    TSet<FObjectKey> Candidates;
+#if !UE_BUILD_SHIPPING
+    if (ActorIdResolver_ForTest)
+    {
+        Candidates = OwnersWithoutObjectId;   // no registry in the tests: every remembered owner
+    }
+    else
+#endif
+    {
+        const UWorld* World = BoundWorld.Get();
+        const int32 RegistryNum = RGLActorLookup::RegistryNum(World);
+        if (RegistryNum < 0)
+        {
+            return;
+        }
+        ++ObjectRefreshCalls;
+        if (!bForce && RegistryNum == ObjectRefreshRegistryNum && ObjectRefreshCalls % 10 != 0)
+        {
+            return;
+        }
+        ObjectRefreshRegistryNum = RegistryNum;
+        TArray<AActor*> Registered;
+        RGLActorLookup::GetRegisteredActors(World, Registered);
+        TArray<AActor*> Attached;
+        for (AActor* Actor : Registered)
+        {
+            bool bAlreadyKnown = false;
+            KnownRegistryActors.Add(FObjectKey(Actor), &bAlreadyKnown);
+            if (bAlreadyKnown && !bForce)
+            {
+                continue;
+            }
+            Candidates.Add(FObjectKey(Actor));
+            Attached.Reset();
+            Actor->GetAttachedActors(Attached, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/true);
+            for (AActor* Child : Attached)
+            {
+                if (Child) Candidates.Add(FObjectKey(Child));
+            }
+        }
+        for (auto It = KnownRegistryActors.CreateIterator(); It; ++It)
+        {
+            if (!It->ResolveObjectPtr()) It.RemoveCurrent();
+        }
+    }
+    // Only owners remembered without an id matter.
+    TSet<FObjectKey> Wanted;
+    for (const FObjectKey& Key : Candidates)
+    {
+        if (OwnersWithoutObjectId.Contains(Key)) Wanted.Add(Key);
+    }
+    for (auto It = OwnersWithoutObjectId.CreateIterator(); It; ++It)
+    {
+        if (!It->ResolveObjectPtr()) It.RemoveCurrent();   // gone: its entities are gone too
+    }
+    if (Wanted.Num() == 0)
+    {
+        return;
+    }
+    TMap<FObjectKey, int32> NewIds;   // owner -> object id now (0 = still none)
+    auto IdFor = [this, &Wanted, &NewIds](AActor* Owner) -> int32 {
+        if (!Owner) return 0;
+        const FObjectKey Key(Owner);
+        if (!Wanted.Contains(Key)) return 0;
+        if (const int32* Known = NewIds.Find(Key)) return *Known;
+        uint32 CarlaId = 0;
+        int32 Id = 0;
+        if (ResolveCarlaActorId(Owner, CarlaId))
+        {
+            OwnersWithoutObjectId.Remove(Key);
+            Id = ObjectIdForOwner(Owner);
+        }
+        NewIds.Add(Key, Id);
+        return Id;
+    };
+    int32 Tagged = 0;
+    for (auto& Pair : EntityMap)
+    {
+        FEntityInfo& Info = Pair.Value;
+        UStaticMeshComponent* Comp = Info.Component.Get();
+        if (Info.ObjectId != 0 || !Info.Entity || !Comp) continue;
+        const int32 Id = IdFor(Comp->GetOwner());
+        if (Id > 0 && ApplyObjectId(Info.Entity, Id)) { Info.ObjectId = Id; ++Tagged; }
+    }
+    for (auto& Pair : ISMCEntityMap)
+    {
+        FISMCEntityGroup& Group = Pair.Value;
+        UInstancedStaticMeshComponent* Comp = Group.Component.Get();
+        if (Group.ObjectId != 0 || !Comp) continue;
+        const int32 Id = IdFor(Comp->GetOwner());
+        if (Id <= 0) continue;
+        Group.ObjectId = Id;
+        for (rgl_entity_t Entity : Group.Entities) { ApplyObjectId(Entity, Id); ++Tagged; }
+    }
+    for (auto& Pair : SkeletalEntityMap)
+    {
+        FSkeletalEntityInfo& Info = Pair.Value;
+        USkeletalMeshComponent* Comp = Info.Component.Get();
+        if (Info.ObjectId != 0 || !Comp) continue;
+        const int32 Id = IdFor(Comp->GetOwner());
+        if (Id <= 0) continue;
+        Info.ObjectId = Id;   // an entity made later gets it at creation
+        if (Info.Entity && ApplyObjectId(Info.Entity, Id)) ++Tagged;
+    }
+    if (Tagged > 0)
+    {
+        EmitSceneLine(FString::Printf(TEXT("rgl_object_ids_refreshed t=%.3f owners=%d entities=%d objects=%d"),
+            CurrentSimTime, NewIds.Num(), Tagged, FMath::Max(0, CarlaIdByObjectId.Num() - 1)));
+    }
+}
+
+void FRGLSceneManager::SetSensorCountsObjects(const void* SensorId, bool bCounts)
+{
+    if (FSensorRegistration* S = RegisteredSensors.Find(SensorId))
+    {
+        S->bCountsObjects = bCounts;
+    }
+}
+
+void FRGLSceneManager::GetActorCoverage(TMap<uint32, FRGLActorCoverage>& Out) const
+{
+    Out.Reset();
+    const int32 TableSize = CarlaIdByObjectId.Num();
+    auto CarlaIdOf = [this, TableSize](int32 ObjectId) -> uint32 {
+        return (ObjectId > 0 && ObjectId < TableSize) ? CarlaIdByObjectId[ObjectId] : 0u;
+    };
+    for (const auto& Pair : EntityMap)
+    {
+        if (Pair.Value.ObjectId > 0 && Pair.Value.Entity)
+            if (const uint32 Id = CarlaIdOf(Pair.Value.ObjectId)) Out.FindOrAdd(Id).Entities += 1;
+    }
+    for (const auto& Pair : ISMCEntityMap)
+    {
+        if (Pair.Value.ObjectId > 0 && Pair.Value.Entities.Num() > 0)
+            if (const uint32 Id = CarlaIdOf(Pair.Value.ObjectId)) Out.FindOrAdd(Id).Entities += Pair.Value.Entities.Num();
+    }
+    for (const auto& Pair : SkeletalEntityMap)
+    {
+        if (Pair.Value.ObjectId > 0 && Pair.Value.Entity)
+            if (const uint32 Id = CarlaIdOf(Pair.Value.ObjectId)) Out.FindOrAdd(Id).Entities += 1;
+    }
+    // Skeletal completeness: every component the last sync expected has a posed entity (an entity exists only once
+    // posed; it is destroyed when a pose fails).
+    TMap<uint32, bool> Complete;
+    for (const FSkeletalExpected& E : SkeletalExpected)
+    {
+        if (E.CarlaId == 0) continue;
+        bool& bAll = Complete.FindOrAdd(E.CarlaId, true);
+        USkeletalMeshComponent* Comp = E.Component.Get();
+        const FSkeletalEntityInfo* Info = Comp ? SkeletalEntityMap.Find(Comp) : nullptr;
+        if (!Info || !Info->Entity) bAll = false;
+    }
+    for (const auto& Pair : Complete)
+    {
+        FRGLActorCoverage& C = Out.FindOrAdd(Pair.Key);
+        C.bSkeletalExpected = true;
+        C.bSkeletalComplete = Pair.Value;
+    }
+}
+
+void FRGLSceneManager::GetSceneDiagnostics(FRGLSceneDiagnostics& Out) const
+{
+    Out = FRGLSceneDiagnostics();
+    Out.bValid = bInitialized;
+    Out.SkeletalBudget = LastSkeletalBudget;
+    Out.SkeletalCandidates = LastSkeletalCandidates;
+    int32 Live = 0;
+    for (const auto& Pair : SkeletalEntityMap) Live += Pair.Value.Entity ? 1 : 0;
+    Out.SkeletalRegistered = Live;
+    Out.LastFullSyncSceneTime = LastSyncSimTime;
+}
+
+int32 FRGLSceneManager::EffectiveSkeletalBudget(const TArray<USkeletalMeshComponent*>& RankedComps, int32 BaseBudget)
+{
+    const int32 Cap = CVarRGLSkeletalMaxEntitiesWhenCounting.GetValueOnGameThread();
+    if (Cap <= BaseBudget || RankedComps.Num() <= BaseBudget)
+    {
+        return BaseBudget;
+    }
+    bool bAnyCounting = false;
+    for (const auto& Pair : RegisteredSensors) bAnyCounting |= Pair.Value.bCountsObjects;
+    if (!bAnyCounting)
+    {
+        return BaseBudget;
+    }
+    // Position (in the nearest-first ranking) of the farthest component of a CARLA actor within a counting sensor's
+    // range: the budget must reach it for every such actor to be in the scene.
+    int32 Needed = 0;
+    for (int32 i = BaseBudget; i < RankedComps.Num(); ++i)
+    {
+        USkeletalMeshComponent* C = RankedComps[i];
+        if (!IsValid(C)) continue;
+        bool bInRange = false;
+        for (const auto& Pair : RegisteredSensors)
+        {
+            const FSensorRegistration& S = Pair.Value;
+            if (!S.bCountsObjects) continue;
+            const float Reach = SensorRangeCm(S) + C->Bounds.SphereRadius;
+            if (FVector::DistSquared(S.Position, C->Bounds.Origin) <= FMath::Square(Reach)) { bInRange = true; break; }
+        }
+        uint32 CarlaId = 0;
+        if (bInRange && ResolveCarlaActorId(C->GetOwner(), CarlaId))
+        {
+            Needed = i + 1;
+        }
+    }
+    const int32 Budget = FMath::Max(BaseBudget, FMath::Min(Cap, Needed));
+    if (Needed > Cap && !bSkeletalCapWarned)
+    {
+        bSkeletalCapWarned = true;
+        EmitSceneLine(FString::Printf(TEXT("rgl_skeletal_budget_capped t=%.3f needed=%d cap=%d base=%d"),
+            CurrentSimTime, Needed, Cap, BaseBudget));
+    }
+    return Budget;
+}
+
 void FRGLSceneManager::UnregisterSensor(const void* SensorId)
 {
     RegisteredSensors.Remove(SensorId);
@@ -4198,6 +4599,7 @@ bool FRGLSceneManager::RegisterSkeletalComponent(USkeletalMeshComponent* Comp)
     }
     FSkeletalEntityInfo Info;
     Info.Component = Comp; Info.SkeletalMesh = Mesh; Info.LODIndex = LOD; Info.RawBoneNum = RawBoneNum;
+    Info.ObjectId = ObjectIdForOwner(Comp->GetOwner());   // tier4: given to the entity at each (re)creation
     Info.PoseScratch.SetNumUninitialized(RawBoneNum);
     ApplyTickPolicy(Comp, Info, CVarRGLSkeletalAlwaysTickPose.GetValueOnGameThread() != 0);
     SkeletalMeshRefCounts.FindOrAdd(FSkeletalMeshKey{ Mesh, LOD })++;
@@ -4276,6 +4678,7 @@ void FRGLSceneManager::UpdateSkeletalPoses()
             if (!M || !*M) { ToRemove.Add(Pair.Key); continue; }
             rgl_entity_t E = nullptr;
             if (rgl_entity_create(&E, Scene, *M) != RGL_SUCCESS || !E) { WarnSkeletalOnce(Comp, Info.SkeletalMesh, TEXT("rgl_entity_create failed; pending")); continue; }
+            ApplyObjectId(E, Info.ObjectId);   // tier4: also when the entity is recreated after a lost pose
             Info.Entity = E;   // identity transform; world-space poses follow. Never call rgl_entity_set_transform.
         }
         if (rgl_entity_set_pose_world(Info.Entity, Info.PoseScratch.GetData(), Info.RawBoneNum) != RGL_SUCCESS)
@@ -4303,22 +4706,37 @@ void FRGLSceneManager::SyncSkeletalComponents(UWorld* World)
 void FRGLSceneManager::SyncSkeletalCandidates(const TArray<USkeletalMeshComponent*>& Candidates)
 {
     const bool bTickPolicy = CVarRGLSkeletalAlwaysTickPose.GetValueOnGameThread() != 0;
-    const int32 MaxEntities = FMath::Max(0, CVarRGLSkeletalMaxEntities.GetValueOnGameThread());
+    int32 MaxEntities = FMath::Max(0, CVarRGLSkeletalMaxEntities.GetValueOnGameThread());
     for (auto& Pair : SkeletalEntityMap) if (USkeletalMeshComponent* Live = Pair.Value.Component.Get()) ApplyTickPolicy(Live, Pair.Value, bTickPolicy);
 
     // 1) Evaluate every skeletal component: eligible set (with distance), hard-disqualified set, retry set.
     struct FCand { USkeletalMeshComponent* Comp; float DistSq; };
     TArray<FCand> Eligible; TSet<USkeletalMeshComponent*> Disqualified; int32 RangeSkipped = 0, RetryLater = 0;
+    // tier4: the components the scene should hold (eligible, waiting to be readable, failed for good), for the
+    // coverage of their CARLA actors (GetActorCoverage).
+    SkeletalExpected.Reset();
+    auto Expect = [this](USkeletalMeshComponent* C) {
+        uint32 CarlaId = 0;
+        if (C && ResolveCarlaActorId(C->GetOwner(), CarlaId)) SkeletalExpected.Add({C, CarlaId});
+    };
     for (USkeletalMeshComponent* C : Candidates)
     {
         bool bOut = false, bRetry = false; FString Reason;
         if (!ShouldRegisterSkeletalComponent(C, bOut, bRetry, Reason))
         {
-            if (bRetry) { ++RetryLater; WarnSkeletalOnce(C, C->GetSkeletalMeshAsset(), TEXT("not readable yet, will retry: ") + Reason); }
+            if (bRetry) { ++RetryLater; WarnSkeletalOnce(C, C->GetSkeletalMeshAsset(), TEXT("not readable yet, will retry: ") + Reason); Expect(C); }
             else if (bOut) ++RangeSkipped;
-            else Disqualified.Add(C);          // scope/visibility/scale/bNoSkeletonUpdate/bRenderStatic: no hysteresis
+            else
+            {
+                Disqualified.Add(C);          // scope/visibility/scale/bNoSkeletonUpdate/bRenderStatic: no hysteresis
+                // A component skipped for good after a failed extraction would be in the scene otherwise.
+                if (IsValid(C) && C->GetSkeletalMeshAsset() &&
+                    SkeletalSkipped.Contains(FSkeletalSkipKey(FObjectKey(C), FObjectKey(C->GetSkeletalMeshAsset()))))
+                    Expect(C);
+            }
             continue;
         }
+        Expect(C);
         float Best = TNumericLimits<float>::Max();
         for (const auto& S : RegisteredSensors) Best = FMath::Min(Best, (float)FVector::DistSquared(S.Value.Position, C->Bounds.Origin));
         Eligible.Add({ C, Best });
@@ -4346,6 +4764,15 @@ void FRGLSceneManager::SyncSkeletalCandidates(const TArray<USkeletalMeshComponen
     TArray<FCand> Ranked = MoveTemp(Eligible);
     Ranked.Append(Retained);
     Ranked.Sort([](const FCand& A, const FCand& B) { return A.DistSq < B.DistSq; });
+    // tier4: while a sensor counts object hits, the CARLA actors within its range all fit (EffectiveSkeletalBudget).
+    LastSkeletalCandidates = Ranked.Num();
+    {
+        TArray<USkeletalMeshComponent*> RankedComps;
+        RankedComps.Reserve(Ranked.Num());
+        for (const FCand& C : Ranked) RankedComps.Add(C.Comp);
+        MaxEntities = EffectiveSkeletalBudget(RankedComps, MaxEntities);
+    }
+    LastSkeletalBudget = MaxEntities;
     TArray<USkeletalMeshComponent*> OverBudget;
     for (int32 i = MaxEntities; i < Ranked.Num(); ++i)
         if (SkeletalEntityMap.Contains(Ranked[i].Comp)) OverBudget.Add(Ranked[i].Comp);
@@ -4447,6 +4874,7 @@ bool FRGLSceneManager::RegisterSkeletalCutoutComponent(USkeletalMeshComponent* C
     }
     FSkeletalEntityInfo Info;
     Info.Component = Comp; Info.SkeletalMesh = Mesh; Info.LODIndex = LOD; Info.RawBoneNum = Data->RawBoneNum;
+    Info.ObjectId = ObjectIdForOwner(Comp->GetOwner());   // tier4: given to the entity at each (re)creation
     Info.PoseScratch.SetNumUninitialized(Data->RawBoneNum);
     Info.bCutout = true;
     Info.CutoutSource = Data;
@@ -4491,6 +4919,7 @@ bool FRGLSceneManager::UpdateCutoutEntity(USkeletalMeshComponent* Comp, FSkeleta
             WarnSkeletalOnce(Comp, Info.SkeletalMesh, TEXT("self cutout: rgl_entity_create failed; pending"));
             return false;
         }
+        ApplyObjectId(E, Info.ObjectId);   // tier4: also when the entity is recreated
         Info.Entity = E;   // identity transform; world-space poses follow. Never call rgl_entity_set_transform.
     }
     if (rgl_entity_set_pose_world(Info.Entity, Info.PoseScratch.GetData(), Info.RawBoneNum) != RGL_SUCCESS)
@@ -5307,6 +5736,7 @@ void FRGLSceneManager::MaybeEmitAudit(UWorld* World, double SimTime, uint64 Fram
 void FRGLSceneManager::BindWorld(UWorld* World)
 {
     OwnerWorldKey = FObjectKey(World);
+    BoundWorld = World;
     if (!LevelAddedHandle.IsValid())
     {
         LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddRaw(this, &FRGLSceneManager::OnLevelAddedToWorld);
@@ -5404,6 +5834,18 @@ int32 FRGLSceneManager::GetHitDumpEvery()
     return FMath::Max(1, CVarRGLDebugHitDumpEvery.GetValueOnGameThread());
 }
 
+FString FRGLSceneManager::GetObjectHitsDumpDir()
+{
+    ApplySceneCommandLineOverrides();
+    return CVarRGLDebugObjectHitsDumpDir.GetValueOnGameThread();
+}
+
+bool FRGLSceneManager::GetObjectHitsCountAll()
+{
+    ApplySceneCommandLineOverrides();
+    return CVarRGLDebugObjectHitsCountAll.GetValueOnGameThread() != 0;
+}
+
 #if !UE_BUILD_SHIPPING
 void FRGLSceneManager::SyncStaticNow_ForTest(UWorld* World, double Now)
 {
@@ -5471,6 +5913,30 @@ void FRGLSceneManager::AddIdleMeshEntry_ForTest(const UStaticMesh* Asset)
     }
     MeshCache.Add(Key);
     IdleMeshLru.Add(Key);
+}
+int32 FRGLSceneManager::GetObjectIdOfComponent_ForTest(const UActorComponent* Comp) const
+{
+    if (const UInstancedStaticMeshComponent* Ism = Cast<UInstancedStaticMeshComponent>(Comp))
+    {
+        const FISMCEntityGroup* G = ISMCEntityMap.Find(const_cast<UInstancedStaticMeshComponent*>(Ism));
+        return G ? G->ObjectId : -1;
+    }
+    if (const UStaticMeshComponent* Sm = Cast<UStaticMeshComponent>(Comp))
+    {
+        const FEntityInfo* I = EntityMap.Find(const_cast<UStaticMeshComponent*>(Sm));
+        return I ? I->ObjectId : -1;
+    }
+    if (const USkeletalMeshComponent* Sk = Cast<USkeletalMeshComponent>(Comp))
+    {
+        const FSkeletalEntityInfo* I = SkeletalEntityMap.Find(const_cast<USkeletalMeshComponent*>(Sk));
+        return I ? I->ObjectId : -1;
+    }
+    return -1;
+}
+rgl_entity_t FRGLSceneManager::GetStaticEntity_ForTest(const UStaticMeshComponent* Comp) const
+{
+    const FEntityInfo* I = EntityMap.Find(const_cast<UStaticMeshComponent*>(Comp));
+    return I ? I->Entity : nullptr;
 }
 int32 FRGLSceneManager::GetSkyVerdictCount_ForTest() const
 {

@@ -48,12 +48,17 @@
 
 #include "RGLSelfCutout.h"
 
+#include "Carla/RGL/IRGLBackend.h"   // tier4: FRGLActorCoverage, FRGLSceneDiagnostics
+
+#include <functional>
+
 // Forward declarations
 class UWorld;
 class ULevel;
 class AActor;
 class USkeletalMeshComponent;
 class USkeletalMesh;
+class UActorComponent;
 
 /// Result of FRGLSceneManager::AuditScene: how the RGL static scene differs from the world UE has loaded.
 /// Counts are RGL entities (an ISM instance is one entity) unless noted. A "visible level" is
@@ -121,6 +126,9 @@ public:
 
     /// Destroy the singleton instance (call on world teardown).
     static void DestroyInstance(UWorld* World);
+
+    /// tier4: the instance of World if there is one (never creates one: no RGL sensor ticked in World yet).
+    static FRGLSceneManager* FindInstance(UWorld* World);
 
     /// Destroy all singleton instances across all worlds (call on module shutdown).
     static void DestroyAllInstances();
@@ -340,6 +348,51 @@ public:
     static FString GetHitDumpDir();
     static int32 GetHitDumpEvery();
 
+    // ---- tier4: object-level returns (IRGLBackend::GetObjectHits / GetActorCoverage / GetSceneDiagnostics) ----
+
+    /// Ask for a full component scan at the next Update (rgl_scene_sync trigger=request), instead of waiting for the
+    /// periodic sync. Several requests before that Update make one scan.
+    void RequestSync() { bSyncRequested = true; }
+
+    /// Object id table: entry i = the CARLA actor id of object id i (entry 0 unused). Every RGL entity of a CARLA actor
+    /// carries that actor's object id (rgl_entity_set_id, set once at the entity's creation); other entities keep RGL's
+    /// default id. Ids are never reused within this instance, so an id read back from a capture always names the actor
+    /// it was given to.
+    const TArray<uint32>& GetObjectIdTable() const { return CarlaIdByObjectId; }
+
+    /// Whether the loaded RGL library can tag entities (rgl_entity_set_id); without it nothing can be counted.
+    static bool IsObjectIdApiAvailable();
+
+    /// Marks a registered sensor as counting object hits (the skeletal budget then covers the CARLA vehicles and walkers
+    /// within its range, up to rgl.SkeletalMesh.MaxEntitiesWhenCounting). Call each tick after RegisterSensor().
+    void SetSensorCountsObjects(const void* SensorId, bool bCounts);
+
+    /// CARLA actor id -> coverage of every actor with entities, or with skeletal components the last sync expected in the
+    /// scene (see FRGLActorCoverage).
+    void GetActorCoverage(TMap<uint32, FRGLActorCoverage>& Out) const;
+    /// Scene-wide diagnostics (see FRGLSceneDiagnostics); bValid once the scene was initialized.
+    void GetSceneDiagnostics(FRGLSceneDiagnostics& Out) const;
+
+    /// Debug: rgl.Debug.ObjectHitsDumpDir (empty = off; one JSON line per counted capture) and
+    /// rgl.Debug.ObjectHitsCountAll (count the object hits of every RGL lidar session).
+    static FString GetObjectHitsDumpDir();
+    static bool GetObjectHitsCountAll();
+
+#if !UE_BUILD_SHIPPING
+    /// Replaces the CARLA actor lookup (registry of the current episode) of the object ids: returns true and the id when
+    /// Actor itself counts as a CARLA actor. Unset = the registry.
+    std::function<bool(const AActor*, uint32&)> ActorIdResolver_ForTest;
+    /// The object id of a registered component's entities (static, ISM or skeletal); -1 = not registered.
+    int32 GetObjectIdOfComponent_ForTest(const UActorComponent* Comp) const;
+    /// Re-resolve the entities without an object id now (as a sync does when the registry changed).
+    void RefreshObjectIds_ForTest() { RefreshObjectIds(/*bForce=*/true); }
+    /// Static entity of a registered static mesh component (nullptr if none): lets a test raytrace it.
+    rgl_entity_t GetStaticEntity_ForTest(const UStaticMeshComponent* Comp) const;
+    /// The skeletal budget the last skeletal sync used.
+    int32 GetEffectiveSkeletalBudget_ForTest() const { return LastSkeletalBudget; }
+#endif
+
+
 #if !UE_BUILD_SHIPPING
     struct FSceneCounts
     {
@@ -440,6 +493,47 @@ public:
 #endif
 
 private:
+    // ---- tier4: object ids (see GetObjectIdTable) ----
+    /// The CARLA actor Owner belongs to: the first actor of its attachment / ownership ancestors (Owner first, breadth
+    /// first, bounded) registered in the current episode's actor registry. False if none.
+    bool ResolveCarlaActorId(AActor* Owner, uint32& OutId) const;
+    /// The object id of Owner's CARLA actor (allocated at its first use); 0 = no CARLA actor (or no entity id API).
+    /// An owner without one is remembered, so that a later registration of its actor can tag its entities.
+    int32 ObjectIdForOwner(AActor* Owner);
+    /// Tags a new entity with ObjectId (> 0; 0 leaves RGL's default id). False if RGL refused (the entity keeps the
+    /// default id, nothing else changes).
+    bool ApplyObjectId(rgl_entity_t Entity, int32 ObjectId);
+    /// Tags the entities of owners remembered without a CARLA actor whose actor is registered now. Without bForce only
+    /// when the registry changed since the last call, or every 10th call. Called at every sync.
+    void RefreshObjectIds(bool bForce);
+    TMap<uint32, int32> ObjectIdByCarlaId;
+    TArray<uint32> CarlaIdByObjectId;          // index = object id; [0] = 0
+    TSet<FObjectKey> OwnersWithoutObjectId;    // owners of entities created without an object id (not CARLA actors then)
+    TSet<FObjectKey> KnownRegistryActors;      // registry actors RefreshObjectIds has looked at
+    int32 ObjectRefreshRegistryNum = -1;
+    int32 ObjectRefreshCalls = 0;
+    bool bObjectIdFailureLogged = false;
+    TWeakObjectPtr<UWorld> BoundWorld;   // tier4: the world this instance serves (CARLA actor lookups)
+    /// A sync was asked for (RequestSync); consumed by the next Update.
+    bool bSyncRequested = false;
+    /// Skeletal diagnostics of the last skeletal sync.
+    int32 LastSkeletalBudget = 0;
+    int32 LastSkeletalCandidates = 0;
+    bool bSkeletalCapWarned = false;   // the rgl_skeletal_budget_capped line was printed
+    /// Skeletal components the last skeletal sync expected in the scene (eligible, over budget, waiting to be readable,
+    /// or failed): their CARLA actor's coverage is complete only when each of them has a posed entity.
+    struct FSkeletalExpected
+    {
+        TWeakObjectPtr<USkeletalMeshComponent> Component;
+        uint32 CarlaId = 0;
+    };
+    TArray<FSkeletalExpected> SkeletalExpected;
+    /// The budget for this sync: rgl.SkeletalMesh.MaxEntities, raised while a sensor counts object hits so that every
+    /// ranked component of a CARLA actor within a counting sensor's range fits (capped by MaxEntitiesWhenCounting).
+    /// RankedComps: the candidates of the sync, nearest to a sensor first.
+    int32 EffectiveSkeletalBudget(const TArray<USkeletalMeshComponent*>& RankedComps, int32 BaseBudget);
+
+
     FRGLSceneManager();
 
     // Non-copyable
@@ -608,6 +702,7 @@ private:
         EVisibilityBasedAnimTickOption         SavedTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
         bool                                   bSavedURO = true;
         bool                                   bTickPolicyApplied = false;
+        int32                                  ObjectId = 0;       // tier4: object id of every entity (re)created for it
         // Self cutout path: the owner carries a sensor with rgl_self_cutout_radius > 0. Entity is built
         // on CutoutMesh (owned here, never in SkeletalMeshCache): the triangles not near any of those
         // sensors. CutoutMesh is rebuilt whenever CutoutConfig changes.
@@ -743,6 +838,7 @@ private:
         bool bTransformInitialized = false; // True after first transform set
         bool bInRange = true;              // Distance culling state
         FTransform LastTransform;           // Cached for change detection
+        int32 ObjectId = 0;                 // tier4: object id given to Entity (0 = RGL's default id)
     };
     TMap<UStaticMeshComponent*, FEntityInfo> EntityMap;
 
@@ -762,6 +858,7 @@ private:
         TArray<FSphere3f> InstanceSpheres;
         /// Per instance of the component: true while the instance has an entity in Entities.
         TBitArray<> RegisteredMask;
+        int32 ObjectId = 0;               // tier4: object id given to every entity of the group (0 = RGL's default id)
     };
     TMap<UInstancedStaticMeshComponent*, FISMCEntityGroup> ISMCEntityMap;
 
@@ -849,6 +946,7 @@ private:
         bool    bWpStartupUpdatePending = false;
         double  LastRefreshGapSeconds = 0.0;       // sim time between the last two refreshes
         float   ObservedSpeedCmps = 0.0f;          // distance / time between the last two refreshes
+        bool    bCountsObjects = false;            // tier4: SetSensorCountsObjects
     };
     /// Key = sensor id (session handle). Pointer key uses pointer hashing.
     TMap<const void*, FSensorRegistration> RegisteredSensors;
