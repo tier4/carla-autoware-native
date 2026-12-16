@@ -19,6 +19,26 @@ return modes, noise, motion and packet timing.
 
 ## Running a rig
 
+Paced motion defaults to Linux software ETF. The sending process needs
+`CAP_NET_ADMIN` in its network namespace for `SO_TXTIME` with `CLOCK_TAI`.
+The first motion step checks the initial IPv4 routes and expects a root
+`prio` qdisc with a dedicated priority 6 band for strict software ETF.
+The server does not change system queues. Restart after routing changes.
+Use `TGL_TXTIME=off` explicitly for the userspace compatibility path.
+
+For a fresh disposable container with `--network none --cap-add NET_ADMIN`
+and no existing loopback qdisc, configure the isolated interface before launch.
+
+```sh
+tc qdisc add dev lo root handle 1: prio bands 2 priomap 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0
+tc qdisc add dev lo parent 1:2 handle 20: etf clockid CLOCK_TAI delta 300000
+```
+
+The ETF threads share the last CPU in the calling thread's affinity mask.
+UDP delivery may still be reordered. Check per-port sequence numbers when
+recording. These commands cover local loopback only. Keep shared NIC traffic
+separate from strict ETF.
+
 Start the server with the desired flags. Use a dedicated synchronous world.
 Before spawning the sensor, configure the physics rate and attach **one**
 actor to a physics-enabled vehicle. For example, given a CARLA Python
@@ -45,7 +65,8 @@ the process-wide ports. Additional LiDAR actors do not produce separate rigs.
 No IMU actor is required. TGL sends UDP directly and does not publish the RGL
 Python point-cloud callback or RGL ROS topics.
 
-The upstream Python client may warn when the substep count exceeds 16.
+Use the Python wheel built with the server. Older clients may warn when
+the substep count exceeds the UE editor slider limit of 16.
 Check the server log for `TGL 4000 Hz: 100 poses per tick`. The post-solve
 callback samples the body every 250 microseconds. TGL checks the actual
 sample count and interval and stops on mismatch. Each millisecond uses eight
@@ -71,7 +92,19 @@ Static geometry is collected at startup from components intersecting a box
 extending 800 m from the initial vehicle position on each axis. Recreate the
 rig after a map change or moving outside coverage. Movable and skeletal
 components within 265 m are refreshed each tick, including the ego vehicle.
-Skeletal geometry needs CPU-readable vertices and skin weights.
+Skeletal geometry needs CPU-readable LOD 0 vertices and skin weights at
+registration. The SDK keeps the bind positions, weights and indices on the
+GPU. A changed skeleton supplies its local bone matrices. A CUDA kernel
+writes the next OptiX vertex key without reading the result back to the CPU.
+The previous key stays resident for motion interpolation. Spawn, replacement
+and teleport reset the keys. The game thread gathers scene state. One
+outstanding scan can overlap the next physics frame. Session teardown waits
+for its completion before releasing scene data or draining UDP.
+
+Live mode paces packets on the wall clock. For offline throughput tests add
+`-tgl-unpaced` to `-tgl`. Simulation timestamps, per-channel firing times,
+motion samples and sensor profiles stay unchanged. UDP arrives in bursts
+and may overflow slow receivers. Measure packet loss separately.
 
 ## Reflectivity
 

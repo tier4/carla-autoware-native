@@ -24,10 +24,22 @@ struct TaigaLidarInstance {
     uint32_t reset;       // teleport, spawn, or topology replacement
 };
 
+// Parallel to instances. Zero initialize for ordinary or unchanged geometry.
+// On spawn/reset xyz is the bind position. Supply stride packed words per vertex
+// (low 16 bits: global bone, high 16: UNORM weight), then only the palette
+// on deformation. Matrices are row-major 4x4, row-vector convention.
+struct TaigaLidarSkin {
+    const uint32_t* influences;
+    const float* matrices;
+    uint32_t stride, bones;
+};
+
 // Reflectivity quantiles [12 classes][7 bins][101], 12 correlation weights, then
 // 2^20 normal lattice values. Distances use XY in the supplied base frame.
 constexpr uint32_t taiga_reflectivity_size = 12*7*101+12+(1u<<20);
 extern "C" {
+int taiga_lidar_set_skinned_instances(TaigaLidar*, const TaigaLidarInstance*, uint32_t count,
+    int64_t begin_ms, int64_t end_ms, const uint8_t* classes, const TaigaLidarSkin* skins) noexcept;
 // Call after set_scene with one class per triangle. One row-major sensor-to-base
 // 3x4 transform per device (metres). All buffers are copied. Default is off.
 int taiga_lidar_set_reflectivity(TaigaLidar*, const float* model, uint32_t floats,
@@ -40,6 +52,8 @@ int taiga_lidar_set_instances(TaigaLidar*, const TaigaLidarInstance*, uint32_t c
 TaigaLidar* taiga_lidar_create(const char* config_path, int64_t epoch_ms) noexcept;
 // Wall-clock streaming. Drive step() continuously on a dedicated worker.
 TaigaLidar* taiga_lidar_create_continuous(const char* config_path) noexcept;
+// Offline replay. Same simulation timestamps, no wall-clock UDP pacing.
+TaigaLidar* taiga_lidar_create_unpaced(const char* config_path) noexcept;
 // Live UTC motion only. Missing the specified microsecond discards the packet.
 TaigaLidar* taiga_lidar_create_deadline(const char* config_path, uint32_t delay_us) noexcept;
 int taiga_lidar_get_packet_stats(TaigaLidar*, uint32_t sensor, TaigaLidarPacketStats* out) noexcept;

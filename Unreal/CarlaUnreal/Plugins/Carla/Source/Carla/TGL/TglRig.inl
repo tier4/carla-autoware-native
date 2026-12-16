@@ -1,6 +1,7 @@
 // In-process UDP rig. Included only by RGLLidar.cpp on Linux.
 #pragma once
 #include "Misc/Paths.h"
+#include "Async/Async.h"
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "Misc/CommandLine.h"
@@ -8,6 +9,7 @@
 #include <type_traits>
 #include <cstdlib>
 #include "EngineUtils.h"
+#include "GameFramework/WorldSettings.h"
 #include "Carla/Game/Tagger.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
@@ -99,15 +101,17 @@ struct Session
   decltype(&taiga_lidar_destroy) Destroy;
   decltype(&taiga_lidar_last_error) Error;
   decltype(&taiga_lidar_set_scene) Static;
-  decltype(&taiga_lidar_set_instances) Dynamic;
+  decltype(&taiga_lidar_set_skinned_instances) Dynamic;
   bool Table = FParse::Param(FCommandLine::Get(), TEXT("tgl-reflectivity"));
   decltype(&taiga_lidar_set_reflectivity) Calibrate;
-  decltype(&taiga_lidar_set_labeled_instances) Labeled;
   decltype(&taiga_lidar_step_motion) Step;
   TWeakObjectPtr<AActor> Owner;
   TWeakObjectPtr<AActor> Ego;
   TMap<TWeakObjectPtr<UMeshComponent>, Entry> Last;
   TArray<TaigaLidarInstance> Instances;
+  TArray<TaigaLidarSkin> Bindings;
+  TArray<uint8> MovingLabels;
+  TArray<FMatrix44f> Matrices;
   uint64 NextID = 1;
   PoseCallback *Callback = nullptr;
   TWeakObjectPtr<UWorld> PhysicsWorld;
@@ -141,7 +145,21 @@ struct Session
   // Temporal samples per millisecond window, independent of rig size.
   static constexpr int32 Knots = 8;
   TArray<TaigaLidarPose> Window;
-  TArray<TaigaLidarPose> History;
+  TArray<TaigaLidarPose> History, Scan;
+  TFuture<bool> Pending;
+
+  bool Drain()
+  {
+    return !Pending.IsValid() || Pending.Consume();
+  }
+
+  bool Trace(const TArray<TaigaLidarPose> &Samples, int32 At, int64 Ms)
+  {
+    for (int i = 0; i < Pos.Num(); ++i)
+      for (int j = 0; j < Knots; ++j)
+        Window[Knots * i + j] = Samples[(At + j) * Pos.Num() + i];
+    return Check(Step(Handle, Ms, 250000, Window.GetData(), Pos.Num()));
+  }
 
   static bool ReadNumbers(const FString &Line, float *Values, int32 Count, bool Named)
   {
@@ -200,7 +218,9 @@ struct Session
   struct SkinCache
   {
     TWeakObjectPtr<USkeletalMesh> Mesh;
-    Vertices Local;
+    const FSkinWeightVertexBuffer *Weights = nullptr;
+    TArray<uint32> Packed;
+    uint32 Stride = 0;
     TArray<uint32> Indices;
     TArray<FMatrix44f> Pose;
   };
@@ -252,15 +272,15 @@ struct Session
         Valid = false;
       }
     };
-    Load(Create, "taiga_lidar_create_continuous");
+    Load(Create, FParse::Param(FCommandLine::Get(), TEXT("tgl-unpaced"))
+                     ? "taiga_lidar_create_unpaced" : "taiga_lidar_create_continuous");
     Load(Destroy, "taiga_lidar_destroy");
     Load(Error, "taiga_lidar_last_error");
     Load(Static, "taiga_lidar_set_scene");
-    Load(Dynamic, "taiga_lidar_set_instances");
+    Load(Dynamic, "taiga_lidar_set_skinned_instances");
     if (Table)
     {
       Load(Calibrate, "taiga_lidar_set_reflectivity");
-      Load(Labeled, "taiga_lidar_set_labeled_instances");
     }
     Load(Step, "taiga_lidar_step_motion");
     if (!Valid)
@@ -278,6 +298,7 @@ struct Session
   }
   ~Session()
   {
+    Drain();
     if (Callback && PhysicsWorld.IsValid())
     {
       auto *Scene = PhysicsWorld->GetPhysicsScene();
@@ -391,7 +412,7 @@ struct Session
       }
     }
   }
-  void Skin(USkinnedMeshComponent *Comp, TaigaLidarInstance &Item)
+  void Skin(USkinnedMeshComponent *Comp, TaigaLidarInstance &Item, TaigaLidarSkin &Binding)
   {
     auto *Mesh = Cast<USkeletalMesh>(Comp->GetSkinnedAsset());
     const auto *RD = Mesh ? Mesh->GetResourceForRendering() : nullptr;
@@ -408,18 +429,36 @@ struct Session
     const auto *I = LOD.MultiSizeIndexContainer.GetIndexBuffer();
     if (!I || !I->GetResourceDataSize() || SW->GetNumVertices() != LOD.GetNumVertices())
       return;
-    TArray<FMatrix44f> Matrices;
+    Matrices.Reset();
     if (Comp->GetComponentSpaceTransforms().Num() < Mesh->GetRefBasesInvMatrix().Num())
       return;
     Comp->CacheRefToLocalMatrices(Matrices);
     if (Matrices.Num() < Mesh->GetRefSkeleton().GetRawBoneNum())
       return;
     auto &Cache = Skins.FindOrAdd(Comp);
-    if (Cache.Mesh.Get() != Mesh)
+    const auto &Positions = LOD.StaticVertexBuffers.PositionVertexBuffer;
+    if (!Matrices.Num() || !Positions.GetNumVertices() || Positions.GetNumVertices() != LOD.GetNumVertices() ||
+        Positions.GetStride() != sizeof(FVector3f))
+      return;
+    if (Cache.Mesh.Get() != Mesh || Cache.Weights != SW || Cache.Pose.Num() != Matrices.Num())
     {
       Item.reset = 1;
       Cache = SkinCache{};
       Cache.Mesh = Mesh;
+      Cache.Weights = SW;
+      const uint32 MaxWeights = SW->GetMaxBoneInfluences();
+      // Compact rigid sections to one word per vertex. Keep the complete
+      // influence order for blended vertices, including variable-weight LODs.
+      for (const auto &S : LOD.RenderSections)
+        if (!S.bDisabled)
+          Cache.Stride = FMath::Max(Cache.Stride, uint32(S.MaxBoneInfluences));
+      if (!Cache.Stride || Cache.Stride > MaxWeights ||
+          uint64(Cache.Stride) * LOD.GetNumVertices() > MAX_int32)
+      {
+        Skins.Remove(Comp);
+        return;
+      }
+      Cache.Packed.SetNumZeroed(Cache.Stride * LOD.GetNumVertices());
       Cache.Indices.Reserve(I->Num());
       for (const auto &S : LOD.RenderSections)
       {
@@ -429,6 +468,28 @@ struct Session
         {
           Skins.Remove(Comp);
           return;
+        }
+        const uint32 Base = S.GetVertexBufferIndex();
+        if (uint64(Base) + S.NumVertices > LOD.GetNumVertices())
+        {
+          Skins.Remove(Comp);
+          return;
+        }
+        for (uint32 v = Base; v < Base + S.NumVertices; ++v)
+        {
+          for (uint32 j = 0; j < uint32(S.MaxBoneInfluences); ++j)
+          {
+            const uint32 Weight = SW->GetBoneWeight(v, j);
+            if (!Weight)
+              continue;
+            const int32 Bone = SW->GetBoneIndex(v, j);
+            if (!S.BoneMap.IsValidIndex(Bone) || !Matrices.IsValidIndex(S.BoneMap[Bone]))
+            {
+              Skins.Remove(Comp);
+              return;
+            }
+            Cache.Packed[v * Cache.Stride + j] = (Weight << 16) | S.BoneMap[Bone];
+          }
         }
         for (uint32 j = 0; j < 3 * S.NumTriangles; ++j)
         {
@@ -442,26 +503,22 @@ struct Session
         }
       }
     }
-    bool Changed = Item.reset != 0;
-    if (Cache.Pose.Num() != Matrices.Num() ||
-        FMemory::Memcmp(Cache.Pose.GetData(), Matrices.GetData(), sizeof(FMatrix44f) * Matrices.Num()) != 0)
+    static_assert(sizeof(FMatrix44f) == 16 * sizeof(float));
+    if (Item.reset || FMemory::Memcmp(Cache.Pose.GetData(), Matrices.GetData(), sizeof(FMatrix44f) * Matrices.Num()))
     {
-      Vertices Fresh;
-      USkinnedMeshComponent::ComputeSkinnedPositions(Comp, Fresh, Matrices, LOD, *SW);
-      if (Fresh.Num() != Cache.Local.Num() ||
-          FMemory::Memcmp(Fresh.GetData(), Cache.Local.GetData(), Fresh.Num() * sizeof(FVector3f)) != 0)
-      {
-        Cache.Local = MoveTemp(Fresh);
-        Changed = true;
-      }
-      Cache.Pose = MoveTemp(Matrices);
+      Swap(Cache.Pose, Matrices);
+      Binding.matrices = &Cache.Pose[0].M[0][0];
+      Binding.bones = Cache.Pose.Num();
     }
-    if (Cache.Local.Num() != int32(LOD.GetNumVertices()))
-      return;
-    Item.vertex_count = Cache.Local.Num();
+    Item.vertex_count = LOD.GetNumVertices();
     Item.triangle_count = Cache.Indices.Num() / 3;
-    Item.indices = Item.reset ? Cache.Indices.GetData() : nullptr;
-    Item.xyz = Changed ? Raw(Cache.Local) : nullptr;
+    if (Item.reset)
+    {
+      Item.xyz = &Positions.VertexPosition(0).X;
+      Item.indices = Cache.Indices.GetData();
+      Binding.influences = Cache.Packed.GetData();
+      Binding.stride = Cache.Stride;
+    }
   }
 
   void SetMatrix(TaigaLidarInstance &Item, const FTransform &T)
@@ -562,19 +619,27 @@ struct Session
     return Check(Calibrate(Handle, Model.GetData(), Model.Num(), Labels.GetData(), Labels.Num(), Mounts.GetData(), Pos.Num()));
   }
 
-  bool Gather(UWorld *World, int64 Begin, int64 End)
+  bool Gather(UWorld *World)
   {
     Vertices Map;
-    TArray<uint8> Labels, MovingLabels;
+    TArray<uint8> Labels;
+    MovingLabels.Reset();
     Instances.Reset();
+    Bindings.Reset();
     TMap<TWeakObjectPtr<UMeshComponent>, Entry> Now;
     // Bound initial static map memory for large worlds.
     const FBox Area = FBox::BuildAABB(Origin, FVector(80000.));
-    for (TActorIterator<AActor> It(World); It; ++It)
+    const auto SensorPosition = Owner->GetActorLocation();
+    auto GatherActor = [&](AActor *Actor)
     {
-      AActor *Actor = *It;
       if (!IsValid(Actor) || Actor->IsHidden())
-        continue;
+        return;
+      // Recheck mobility and component count every tick.
+      auto *RootComponent = Actor->GetRootComponent();
+      if (Frames && RootComponent && RootComponent->Mobility == EComponentMobility::Static &&
+          RootComponent->IsA<UStaticMeshComponent>() && Actor->GetComponents().Num() == 1 &&
+          !RootComponent->GetAttachParent() && !Actor->IsA<APawn>())
+        return;
       const bool Pawn = Actor->IsA<APawn>();
       const bool IsSelf = Actor == Ego.Get() || (Ego.IsValid() && Actor->IsAttachedTo(Ego.Get()));
 
@@ -595,7 +660,7 @@ struct Session
           }
           continue;
         }
-        if (Comp->Bounds.GetBox().ComputeSquaredDistanceToPoint(Owner->GetActorLocation()) >
+        if (Comp->Bounds.GetBox().ComputeSquaredDistanceToPoint(SensorPosition) >
             FMath::Square(26500.))
           continue;
         const auto &T = Comp->GetComponentTransform();
@@ -612,6 +677,7 @@ struct Session
         else
           Data.Asset = SM->GetStaticMesh();
         TaigaLidarInstance Item{};
+        TaigaLidarSkin Binding{};
         Item.id = Data.Id;
         Item.ego = IsSelf ? 1 : 0;
         Item.reset = !Old || !Old->Triangles || Old->Asset != Data.Asset ||
@@ -623,7 +689,7 @@ struct Session
           if (!OriginalTicks.Contains(SK))
             OriginalTicks.Add(SK, SK->VisibilityBasedAnimTickOption);
           SK->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-          Skin(SK, Item);
+          Skin(SK, Item, Binding);
         }
         else
         {
@@ -644,12 +710,34 @@ struct Session
         if (!Data.Triangles)
           continue;
         Instances.Add(Item);
+        Bindings.Add(Binding);
         if (Table)
         {
           MovingLabels.Add(Category(Comp, Actor, IsSelf));
         }
       }
-    }
+    };
+    // Iterate in the same persistent/streaming order as UE 5.8. Avoid
+    // building a temporary list of every world actor on each scan.
+    const auto *ActiveCollection = World->GetActiveLevelCollection();
+    auto GatherLevel = [&](ULevel *Level)
+    {
+      if (!Level || !((Level->bIsVisible && !Level->bIsBeingRemoved) ||
+                      Level->bIsAssociatingLevel || Level->bIsDisassociatingLevel))
+        return;
+      const auto *Collection = Level->GetCachedLevelCollection();
+      if (Collection && ActiveCollection && Collection != ActiveCollection &&
+          Collection->GetType() != ELevelCollectionType::StaticLevels)
+        return;
+      const bool Persistent = Level == World->PersistentLevel;
+      for (AActor *Actor : Level->Actors)
+        if (Persistent || (IsValid(Actor) && !Actor->IsA<AWorldSettings>()))
+          GatherActor(Actor);
+    };
+    GatherLevel(World->PersistentLevel);
+    for (ULevel *Level : World->GetLevels())
+      if (Level != World->PersistentLevel)
+        GatherLevel(Level);
     for (auto I = OriginalTicks.CreateIterator(); I; ++I)
     {
       auto *C = I.Key().Get();
@@ -670,9 +758,13 @@ struct Session
       if (Table && !Configure(Labels))
         return false;
     }
-    if (Table)
-      return Check(Labeled(Handle, Instances.GetData(), Instances.Num(), Begin, End, MovingLabels.GetData()));
-    return Check(Dynamic(Handle, Instances.GetData(), Instances.Num(), Begin, End));
+    return true;
+  }
+
+  bool UpdateScene(int64 Begin, int64 End)
+  {
+    return Check(Dynamic(Handle, Instances.GetData(), Instances.Num(), Begin, End,
+                         Table ? MovingLabels.GetData() : nullptr, Bindings.GetData()));
   }
 
   // Each millisecond needs eight consecutive 250 us poses, including
@@ -719,23 +811,48 @@ struct Session
     if (!Frames)
       Next = Begin + 1;
     int32 At = Frames ? 0 : 2;
-    // Trace the trailing slice against the previous dynamic scene.
-    bool Updated = false;
-    for (; At + Knots <= History.Num() / Pos.Num(); At += 4)
+    // Only one scan may own the SDK. Complete the previous interval
+    // (including its lookahead slice) before replacing the motion keys.
+    if (!Drain())
+      return false;
+    const int32 Samples = History.Num() / Pos.Num();
+    while (Next < Begin && At + Knots <= Samples)
     {
-      if (!Updated && Next >= Begin)
-      {
-        if (!Gather(World, Begin, End))
-          return false;
-        Updated = true;
-      }
-      for (int i = 0; i < Pos.Num(); ++i)
-        for (int j = 0; j < Knots; ++j)
-          Window[Knots * i + j] = History[(At + j) * Pos.Num() + i];
-      if (!Check(Step(Handle, Next++, 250000, Window.GetData(), Pos.Num())))
+      if (!Trace(History, At, Next++))
         return false;
+      At += 4;
     }
-    History.RemoveAt(0, At * Pos.Num(), EAllowShrinking::No);
+    if (At + Knots <= Samples)
+    {
+      if (!Gather(World))
+        return false;
+      // Bind uploads borrow UE vertex memory. Finish those while the
+      // component is alive on the game thread. Other frames refer only to
+      // session-owned matrices and transforms, valid until the next Drain.
+      const bool Upload = Instances.ContainsByPredicate([](const TaigaLidarInstance &I) { return I.reset != 0; });
+      if (Upload && !UpdateScene(Begin, End))
+        return false;
+      const int32 Count = 1 + (Samples - At - Knots) / 4;
+      const int64 FirstMs = Next;
+      Next += Count;
+      // Swap ownership instead of copying the entire frame. Only the few
+      // overlapping samples must be retained for next tick's lookahead.
+      Swap(Scan, History);
+      History.Reset();
+      const int32 Offset = (At + Count * 4) * Pos.Num();
+      History.Append(Scan.GetData() + Offset, Scan.Num() - Offset);
+      Pending = Async(EAsyncExecution::ThreadPool, [this, At, Count, FirstMs, Begin, End, Upload]()
+      {
+        if (!Upload && !UpdateScene(Begin, End))
+          return false;
+        for (int32 i = 0; i < Count; ++i)
+          if (!Trace(Scan, At + i * 4, FirstMs + i))
+            return false;
+        return true;
+      });
+    }
+    else
+      History.RemoveAt(0, At * Pos.Num(), EAllowShrinking::No);
     LastEnd = End;
     ++Frames;
     return true;
