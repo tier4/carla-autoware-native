@@ -148,7 +148,7 @@ Its behavior depends on the extension revision and applied patches.
 | Firing pattern | Preset ray layouts, periodic ranges and masks, including a high-resolution preset | Model firing schedules, per-channel timing, high-resolution mode and model-specific field-of-view controls |
 | Beam divergence | Configurable horizontal and vertical spread, off by default in the Python preset helper | One ray per firing |
 | Intensity | RGL intensity and return selection depend on the scene and beam settings | Zero by default. Optional class and range calibration supplies reflectivity for the hit |
-| Range noise | Configurable Gaussian base deviation and distance slope | Fitted per-model range curves with incidence-angle and channel factors |
+| Range noise | Configurable Gaussian base deviation and distance slope | Model-specific range, incidence and channel factors, plus reflectivity when calibrated |
 | Direction noise | Configurable rotation axis, applied to rays or hit points | Model-specific elevation noise applied before tracing |
 | UDP delivery | Packets emitted in batches per capture in the compared extension | Sender threads schedule individual packets against a clock |
 | Driver control | The UDP extension alone does not serve sensor control requests | PTC calibration queries over TCP and a simulated QT128C2X HTTP power response |
@@ -185,6 +185,12 @@ about the Y axis. TGL perturbs sensor-frame elevation before ray tracing.
 Its elevation standard deviations are 0.0025° for OT128, 0.010° for
 QT128C2X and 0° for PandarXT-32. The axes differ, so these values alone
 cannot rank point accuracy. TGL also applies range noise to PandarXT-32.
+
+With `-tgl-reflectivity`, TGL samples the return intensity once per hit.
+The same 8-bit value appears in the UDP packet and selects a model-specific
+multiplier for the range noise standard deviation before 4 mm quantization.
+Both Dual slots share that measurement. A sampled intensity of zero selects
+the lowest intensity bin. With no calibration table the multiplier is 1.
 
 ### Packet and timing checks
 

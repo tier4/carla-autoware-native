@@ -56,6 +56,14 @@ TaigaLidar* taiga_lidar_create_continuous(const char* config_path) noexcept;
 TaigaLidar* taiga_lidar_create_unpaced(const char* config_path) noexcept;
 // Live UTC motion only. Missing the specified microsecond discards the packet.
 TaigaLidar* taiga_lidar_create_deadline(const char* config_path, uint32_t delay_us) noexcept;
+// Immutable static scene on the caller's current device and one distinct
+// CUDA ordinal. 1..10000 us selects deadline mode, 0 selects unpaced replay.
+TaigaLidar* taiga_lidar_create_paired_motion(const char* config_path, uint32_t delay_us,
+    const float* xyz, uint32_t triangles, int32_t alternate_device) noexcept;
+// One continuous UTC/sequence stream. Choose the resident copy per millisecond:
+// 0 for the original GPU, 1 for the alternate. Serialize calls on the handle.
+int taiga_lidar_step_motion_on(TaigaLidar*, int64_t utc_ms, uint32_t offset_ns,
+    const TaigaLidarPose* poses, uint32_t sensor_count, uint32_t copy) noexcept;
 int taiga_lidar_get_packet_stats(TaigaLidar*, uint32_t sensor, TaigaLidarPacketStats* out) noexcept;
 int taiga_lidar_set_scene(TaigaLidar*, const float* xyz, uint32_t triangle_count) noexcept;
 // Two matching triangle soups in world metres. Clamps firing times to [begin_ms,end_ms].
