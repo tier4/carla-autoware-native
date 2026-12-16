@@ -21,9 +21,15 @@
 #include "Carla/RGL/IRGLBackend.h"
 #include "Carla/Sensor/RGLLidar.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
+#include "Carla/Walker/WalkerBase.h"
 
 #include <util/ue-header-guard-begin.h>
 #include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
 #include "Engine/World.h"
 #include "Misc/FileHelper.h"
 #include <util/ue-header-guard-end.h>
@@ -62,6 +68,7 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kCmToM = 0.01;
 /// Frames of object snapshots kept for LiDAR captures that arrive a frame late.
 constexpr int32 kSnapshotFrames = 8;
+constexpr double kSampleEpsilon = 1.0e-4;
 /// Pedestrian boxes are at least this long and wide (a walker's mesh box can be
 /// thinner than the space a walking person takes).
 constexpr double kMinPedestrianSize = 0.4;
@@ -95,6 +102,12 @@ struct FGroundTruthSample
 {
   std::optional<cmsg::TrackedObjects> Objects;
   std::optional<cmsg::ObjectLidarVisibilityArray> Visibility;
+};
+
+struct FObjectGeometry
+{
+  uint8 Label = ao::UNKNOWN;
+  FBox LocalBox{ForceInit};
 };
 
 struct FLidarSource
@@ -135,7 +148,7 @@ struct FAutowareObjectsSensorState
   ao::KinematicsTracker Tracker;
   uint64 NoiseSeed = 0u;
   uint64 SampleIndex = 0u;
-  TMap<uint32, uint8> LabelCache;
+  TMap<uint32, FObjectGeometry> Geometry;
   std::deque<FFrameSample> Snapshots;
   TArray<FLidarSource> Lidars;
   // Newest capture of each lidar not yet used by a sample.
@@ -340,25 +353,57 @@ ACarlaWheeledVehicle *AAutowareObjectsSensor::FindEgo() const
 namespace
 {
 
-/// Axis-aligned extent (half sizes) of an oriented box seen in a yaw-only
-/// frame: the box of the object drawn with yaw only, as 3D object boxes are,
-/// tight around the engine's (possibly pitched or rolled) box.
-FVector HeadingFrameExtent(const FTransform &BoxWorld, const FVector &Extent, const FVector &Forward)
+/// Skin the walker's current pose in component space. Cooked meshes can discard
+/// CPU buffers; in that case keep the registered actor box rather than reading
+/// GPU-only buffers or forcing a render-thread readback.
+void FitWalkerBox(const AActor &Actor, FBox &Out)
 {
-  const FVector F = FVector(Forward.X, Forward.Y, 0.0).GetSafeNormal();
-  const FVector L(-F.Y, F.X, 0.0);
-  const FVector U(0.0, 0.0, 1.0);
-  const FQuat Q = BoxWorld.GetRotation();
-  const FVector Axes[3] = {Q.GetAxisX(), Q.GetAxisY(), Q.GetAxisZ()};
-  const double E[3] = {Extent.X, Extent.Y, Extent.Z};
-  FVector Out(0.0);
-  for (int i = 0; i < 3; ++i)
+  const AWalkerBase *Walker = Cast<AWalkerBase>(&Actor);
+  if (!Walker || Walker->bUsesWheelChair)
   {
-    Out.X += FMath::Abs(FVector::DotProduct(Axes[i], F)) * E[i];
-    Out.Y += FMath::Abs(FVector::DotProduct(Axes[i], L)) * E[i];
-    Out.Z += FMath::Abs(FVector::DotProduct(Axes[i], U)) * E[i];
+    return; // The registered wheelchair box includes the attached chair.
   }
-  return Out;
+  USkeletalMeshComponent *Mesh = Walker->GetMesh();
+  const auto *Asset = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
+  const auto *Data = Asset ? Asset->GetResourceForRendering() : nullptr;
+  if (!Data || Mesh->GetComponentSpaceTransforms().Num() < Asset->GetRefSkeleton().GetRawBoneNum())
+  {
+    return;
+  }
+  for (const FSkeletalMeshLODRenderData &Lod : Data->LODRenderData)
+  {
+    const auto &Positions = Lod.StaticVertexBuffers.PositionVertexBuffer;
+    const FSkinWeightVertexBuffer *Weights = Lod.GetSkinWeightVertexBuffer();
+    if (!Positions.GetAllowCPUAccess() || !Positions.GetNumVertices() ||
+        !Weights || Weights->GetNumVertices() != Positions.GetNumVertices() ||
+        !Weights->GetDataVertexBuffer() || !Weights->GetDataVertexBuffer()->GetWeightData() ||
+        (Weights->GetVariableBonesPerVertex() &&
+         (!Weights->GetLookupVertexBuffer() || !Weights->GetLookupVertexBuffer()->GetLookupData())))
+    {
+      continue;
+    }
+    TArray<FMatrix44f> Matrices;
+    Mesh->CacheRefToLocalMatrices(Matrices);
+    TArray<FVector3f> Vertices;
+    USkinnedMeshComponent::ComputeSkinnedPositions(Mesh, Vertices, Matrices, Lod, *Weights);
+    const FTransform ToActor = Mesh->GetComponentTransform().GetRelativeTransform(Actor.GetActorTransform());
+    FBox Bounds(ForceInit);
+    for (const auto &Section : Lod.RenderSections)
+    {
+      if (!Section.bDisabled)
+      {
+        for (uint32 I = Section.BaseVertexIndex; I < Section.BaseVertexIndex + Section.NumVertices; ++I)
+        {
+          Bounds += ToActor.TransformPosition(FVector(Vertices[I]));
+        }
+      }
+    }
+    if (Bounds.IsValid && Bounds.GetVolume() > 0.0)
+    {
+      Out = Bounds;
+      return;
+    }
+  }
 }
 
 uint8 ClassifyActor(const FCarlaActor &View, const ao::ClassificationOverrides &Overrides)
@@ -554,15 +599,31 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       continue;
     }
     const FTransform ActorWorld = View->GetActorGlobalTransform();
-    const FBoundingBox &Box = Info->BoundingBox;
-    const FTransform BoxWorld = FTransform(Box.Rotation, Box.Origin) * ActorWorld;
-    const FVector Center = BoxWorld.GetLocation();
-    // Heading: the actor's forward direction projected on the ground plane.
+    FObjectGeometry *Geometry = S.Geometry.Find(Id);
+    if (!Geometry)
+    {
+      Geometry = &S.Geometry.Add(Id);
+      Geometry->Label = ClassifyActor(*View, S.Overrides);
+      if (const auto *Vehicle = Cast<ACarlaWheeledVehicle>(Actor))
+      {
+        Geometry->LocalBox = Vehicle->GetClosedVehicleCuboid();
+      }
+      else
+      {
+        const FBoundingBox &Box = Info->BoundingBox;
+        Geometry->LocalBox = FBox(-Box.Extent, Box.Extent).TransformBy(FTransform(Box.Rotation, Box.Origin));
+      }
+    }
+    // Keep the dimensions in the actor's local axes. Projecting the eight
+    // corners onto a level box would change a rigid vehicle's size on slopes.
     const FVector Forward = ActorWorld.GetRotation().GetForwardVector();
     const double YawDeg = FMath::RadiansToDegrees(std::atan2(Forward.Y, Forward.X));
-    const FVector HalfSize = HeadingFrameExtent(BoxWorld, Box.Extent * ActorWorld.GetScale3D(), Forward);
-    const carla::ros2::AutowareMapPose Map = carla::ros2::CarlaToAutowareMap(
-        S.MapConfig, Center.X * kCmToM, Center.Y * kCmToM, Center.Z * kCmToM, YawDeg);
+    const auto MapCenter = [&](const FBox &Box) {
+      const FVector Center = ActorWorld.TransformPosition(Box.GetCenter());
+      return carla::ros2::CarlaToAutowareMap(
+          S.MapConfig, Center.X * kCmToM, Center.Y * kCmToM, Center.Z * kCmToM, YawDeg);
+    };
+    auto Map = MapCenter(Geometry->LocalBox);
 
     // Kinematics: the engine's velocity only for physics-driven actors;
     // actors moved by teleport (set_transform, scenario bridges) and walkers
@@ -586,6 +647,15 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       Kin = S.Tracker.Update(Id, Pose);
     }
 
+    // Fit limbs only for frames that can be sampled. Keep the velocity
+    // reference above fixed to the actor so a swinging arm cannot move it.
+    FBox Bounds = Geometry->LocalBox;
+    if (Type == FCarlaActor::ActorType::Walker && Now + kSampleEpsilon >= S.NextSampleTime &&
+        std::hypot(Map.x - EgoMap.x, Map.y - EgoMap.y) <= S.Range + Bounds.GetExtent().Size() * kCmToM)
+    {
+      FitWalkerBox(*Actor, Bounds);
+      Map = MapCenter(Bounds);
+    }
     const double Dx = Map.x - EgoMap.x;
     const double Dy = Map.y - EgoMap.y;
     const double Dz = Map.z - EgoMap.z;
@@ -593,17 +663,10 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     {
       continue;
     }
+    const FVector HalfSize = Bounds.GetExtent() * ActorWorld.GetScale3D().GetAbs();
     FObjectSample O;
     O.ActorId = Id;
-    if (const uint8 *Cached = S.LabelCache.Find(Id))
-    {
-      O.Label = *Cached;
-    }
-    else
-    {
-      O.Label = ClassifyActor(*View, S.Overrides);
-      S.LabelCache.Add(Id, O.Label);
-    }
+    O.Label = Geometry->Label;
     O.RoleName = RoleNameOf(*View);
     O.X = Map.x;
     O.Y = Map.y;
@@ -677,7 +740,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   // actors). If some lidar has not delivered for 1.5 sample periods the sample
   // goes ahead without it (lidars_counted < lidars_expected; objects get
   // NO_CAPTURE when no lidar delivered).
-  const double Eps = 1.0e-4;
   const FFrameSample *Snapshot = nullptr;
   std::vector<ao::LidarCapture> Captures;
   if (LidarCount > 0)
@@ -692,7 +754,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     const uint64 Candidate = S.Pending.empty() ? Frame : Latest;
     const auto It = std::find_if(S.Snapshots.rbegin(), S.Snapshots.rend(),
         [Candidate](const FFrameSample &F) { return F.Frame == Candidate; });
-    if ((bAll || bTimeout) && It != S.Snapshots.rend() && It->SimTime >= S.NextSampleTime - Eps)
+    if ((bAll || bTimeout) && It != S.Snapshots.rend() && It->SimTime >= S.NextSampleTime - kSampleEpsilon)
     {
       Snapshot = &*It;
       for (auto &KV : S.Pending)
@@ -706,7 +768,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       S.Pending.clear();
     }
   }
-  else if (Now >= S.NextSampleTime - Eps)
+  else if (Now >= S.NextSampleTime - kSampleEpsilon)
   {
     Snapshot = &S.Snapshots.back();
   }
@@ -937,7 +999,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   // ---- housekeeping ----
   S.Tracker.Prune([&Alive](uint32 Id) { return Alive.Contains(Id); });
   S.Persistence.Prune([&Alive](uint32 Id) { return Alive.Contains(Id); });
-  for (auto It = S.LabelCache.CreateIterator(); It; ++It)
+  for (auto It = S.Geometry.CreateIterator(); It; ++It)
   {
     if (!Alive.Contains(It.Key()))
     {

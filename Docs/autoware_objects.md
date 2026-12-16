@@ -77,10 +77,16 @@ Each `TrackedObject`:
 
 - **Objects**: CARLA vehicles and walkers registered in the episode, in range, the ego excluded.
   Dormant actors (streamed out of a large map) are not published.
-- **Box** (`Shape.BOUNDING_BOX`, `dimensions` = full length, width, height): the yaw-only box that
-  encloses CARLA's actor bounding box, with yaw only (no roll or pitch, also on slopes), as 3D
-  object boxes are drawn for perception datasets. For an upright vehicle it is CARLA's box itself.
-  Walker boxes are at least 0.4 m x 0.4 m.
+- **Box** (`Shape.BOUNDING_BOX`): full length, width and height in metres. The same geometry is
+  used for ground truth and detections. LiDAR returns affect detection decisions, not box fitting.
+  - **Vehicles**: the sensor caches one actor-local box per vehicle, combining `VehicleBounds`
+    with visible static mesh components, including mirrors, glazing and factory lights. Door parts
+    use the closed pose even if the sensor is attached after a door opens. Pitch and roll move the
+    box centre but never enlarge the box. On slopes some points can therefore fall outside the
+    level box. The sensor does not change the actor's collision box or Python `bounding_box`.
+  - **Walkers**: the sensor fits the posed skeletal mesh in actor axes, with a minimum length and
+    width of 0.4 m. The velocity estimate follows a stable reference on the actor so limb motion
+    does not create a false walking speed.
 - **Pose**: the box centre in the map frame; orientation is the actor's heading (yaw only).
   `orientation_availability` is `AVAILABLE`.
 - **Class** (`ObjectClassification`, probability 1): walker -> `PEDESTRIAN`; then
@@ -173,9 +179,11 @@ Autoware without its own detection on that topic.
 
 ## Limitations
 
-- Bounding boxes are CARLA's actor boxes: vehicle boxes are baked into each vehicle blueprint
-  (`VehicleBounds`), and whether mirrors are included depends on the asset. Walker boxes are measured
-  at the spawn pose and do not follow the walking pose.
+- Vehicle fittings must be present in the asset. Extra geometry attached as independent actors is
+  not merged. Open doors and loads do not get separate boxes.
+- Walkers require a refreshed pose and CPU-readable skin weights and vertices for pose fitting.
+  When those are unavailable, or for a wheelchair user whose chair is outside the skeletal mesh,
+  the sensor uses the box recorded at registration.
 - Level-placed vehicles and walkers that are not registered actors (static meshes) are not published.
 - Lidar visibility needs the RGL scene to hold the object: see the RGL scene notes in
   `Docs/rgl/object_hits.md` (skeletal mesh budget, scene sync).
