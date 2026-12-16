@@ -365,14 +365,15 @@ EpisodeProxy Simulator::GetCurrentEpisode() {
           "recommended to set 'fixed_delta_seconds' when running on synchronous mode.");
     }
     else if (settings.synchronous_mode && settings.substepping) {
-      if(settings.max_substeps < 1 || settings.max_substeps > 16) {
-        log_warning(
-            "synchronous mode and substepping are enabled but the number of substeps is not valid. "
-            "Please be aware that this value needs to be in the range [1-16].");
+      // UE's editor metadata clamps this field to 16. Programmatic settings
+      // go straight to Chaos (e.g. 100 samples in a 25 ms frame at 4 kHz).
+      if (settings.max_substeps < 1) {
+        log_warning("Synchronous physics requires at least one substep.");
       }
-      double n_substeps = settings.fixed_delta_seconds.value() / settings.max_substep_delta_time;
-
-      if (n_substeps > static_cast<double>(settings.max_substeps)) {
+      if (!(settings.max_substep_delta_time > 0.0)) {
+        log_warning("Synchronous physics requires a positive max_substep_delta_time.");
+      } else if (settings.fixed_delta_seconds.value() >
+                 static_cast<double>(settings.max_substeps) * settings.max_substep_delta_time) {
         log_warning(
             "synchronous mode and substepping are enabled but the values for the simulation are not valid. "
             "The values should fulfil fixed_delta_seconds <= max_substep_delta_time * max_substeps. "

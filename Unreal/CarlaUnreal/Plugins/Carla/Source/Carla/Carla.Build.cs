@@ -172,6 +172,13 @@ public class Carla :
       
     PublicIncludePaths.Add(ModuleDirectory);
 
+    // Only stage the SDK. Profiles are supplied separately at runtime.
+    if (Target.Platform == UnrealTargetPlatform.Linux)
+    {
+      string TglLibrary = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../ThirdParty/TGL/libtaiga_lidar.so"));
+      RuntimeDependencies.Add(TglLibrary, StagedFileType.NonUFS);
+    }
+
     // OSM2ODR needs no extra library: the converter is compiled into
     // libcarla-server, which this module already links.
 
