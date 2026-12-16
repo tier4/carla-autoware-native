@@ -199,4 +199,16 @@ struct CARLA_API FLidarDescription
   /// Hesai-specific: ensure compatibility with Hesai Pandar ROS driver
   /// quirks (only meaningful for HesaiPandarQT).
   bool UdpHesaiPandarDriverCompat = false;
+
+  /// tier4: trace only a subset of this lidar's rays to count the returns per object
+  /// (rgl_visibility_only, default false). No point cloud, UDP or ROS 2 output.
+  bool RglVisibilityOnly = false;
+
+  /// tier4: fraction of the full ray pattern a visibility-only lidar traces
+  /// (rgl_visibility_ray_ratio, default 0.1, in (0, 1]).
+  float RglVisibilityRayRatio = 0.1f;
+
+  /// tier4: how a visibility-only lidar picks its rays (rgl_visibility_sampling):
+  /// "lattice" (default), "azimuth" or "channel".
+  FString RglVisibilitySampling = TEXT("lattice");
 };
