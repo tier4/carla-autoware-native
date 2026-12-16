@@ -42,6 +42,9 @@ follows a creation already does. Ids are never set per frame.
 UDP and ROS 2 outputs carry. The rays, the outputs and their timing do not change. The only exception is a one-time
 re-validation of the graph when the branch is attached, which RGL triggers for any new node.
 
+The call returns whether the requested state is active. If enabling fails, the objects sensor retries
+on its next lidar refresh. Visibility-only sessions always count and cannot be disabled.
+
 After each graph run the entity ids are read back (4 bytes per hit) and counted on the CPU. The readback is lazy: it
 happens at the session's next `Tick`, or in `GetObjectHits` if that is called first; `GetObjectHits` waits for the
 lidar's graph if that graph is still running.

@@ -1785,16 +1785,16 @@ int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 Total
     return Subset;
 }
 
-void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable)
+bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable)
 {
     if (!Handle)
     {
-        return;
+        return false;
     }
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
     if (Session->bVisibilityOnly || bEnable == Session->bCountObjectHits)
     {
-        return;   // a visibility-only session always counts
+        return bEnable == Session->bCountObjectHits;   // visibility-only sessions always count
     }
     if (bEnable)
     {
@@ -1807,11 +1807,11 @@ void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
                 RglBackendEmitLine(TEXT("rgl_object_hits_unavailable reason=missing_rgl_entity_set_id"));
                 UE_LOG(LogTemp, Error, TEXT("RGL: object hit counting unavailable: the RGL library does not export rgl_entity_set_id."));
             }
-            return;
+            return false;
         }
         if (!Session->CompactNode)
         {
-            return;
+            return false;
         }
         if (!Session->CountYieldNode)
         {
@@ -1819,7 +1819,7 @@ void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
             // nothing else of the graph changes.
             const rgl_field_t CountField = RGL_FIELD_ENTITY_ID_I32;
             rgl_node_t Node = nullptr;
-            RGL_CHECK_RETURN(rgl_node_points_yield(&Node, &CountField, 1), );
+            RGL_CHECK_RETURN(rgl_node_points_yield(&Node, &CountField, 1), false);
             if (rgl_graph_node_add_child(Session->CompactNode, Node) != RGL_SUCCESS)
             {
                 const char* Err = nullptr;
@@ -1827,7 +1827,7 @@ void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
                 UE_LOG(LogTemp, Error, TEXT("RGL: object hit counting: add_child failed: %s"),
                     Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown"));
                 rgl_graph_destroy(Node);
-                return;
+                return false;
             }
             Session->CountYieldNode = Node;
         }
@@ -1846,6 +1846,7 @@ void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
         Session->bCountObjectHits = false;
         Session->bCountPending = false;
     }
+    return true;
 }
 
 bool FRGLBackendImpl::GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) const

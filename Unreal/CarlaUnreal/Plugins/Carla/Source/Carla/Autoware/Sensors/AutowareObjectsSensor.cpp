@@ -26,7 +26,6 @@
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
 #include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
 #include <util/ue-header-guard-end.h>
 
 #include <util/disable-ue4-macros.h>
@@ -49,6 +48,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,6 +89,12 @@ struct FFrameSample
   uint32 StampNsec = 0u;
   carla::ros2::AutowareMapPose Ego;  // the sensor (base_link) in the map frame
   std::vector<FObjectSample> Objects;
+};
+
+struct FGroundTruthSample
+{
+  std::optional<cmsg::TrackedObjects> Objects;
+  std::optional<cmsg::ObjectLidarVisibilityArray> Visibility;
 };
 
 struct FLidarSource
@@ -138,7 +144,7 @@ struct FAutowareObjectsSensorState
   double NextSampleTime = -1.0;
   double LastSampleTime = -1.0;
   ao::DelayQueue<cmsg::DetectedObjects> DetectedQueue;
-  ao::DelayQueue<std::pair<cmsg::TrackedObjects, cmsg::ObjectLidarVisibilityArray>> GroundTruthQueue;
+  ao::DelayQueue<FGroundTruthSample> GroundTruthQueue;
   TWeakObjectPtr<ACarlaWheeledVehicle> Ego;
   double NextEgoSearch = -1.0;
 
@@ -205,6 +211,10 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
     S.Topics.object_visibility = ToStd(Str(TEXT("object_visibility_topic"),
         TEXT("/perception/object_recognition/ground_truth/object_visibility")));
   }
+  if (S.Topics.ground_truth_objects.empty() && S.Topics.object_visibility.empty() && S.Topics.detected_objects.empty())
+  {
+    return;
+  }
   S.Range = FMath::Max(0.0, Double(TEXT("range"), 300.0));
 
   const FString GtFilter = Str(TEXT("ground_truth_filter"), TEXT("range")).ToLower();
@@ -229,9 +239,26 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   S.VelocitySource = Velocity == TEXT("finite_difference") ? EVelocitySource::FiniteDifference
       : Velocity == TEXT("simulation") ? EVelocitySource::Simulation : EVelocitySource::Auto;
 
-  // Detection model.
+  S.GroundTruthDelay = FMath::Max(0.0, Double(TEXT("ground_truth_publishing_delay"), 0.0));
+  S.MapConfig.reference_map_x = Double(TEXT("reference_map_x"), 0.0);
+  S.MapConfig.reference_map_y = Double(TEXT("reference_map_y"), 0.0);
+  S.MapConfig.reference_map_z = Double(TEXT("reference_map_z"), 0.0);
+  S.MapConfig.reference_map_yaw = Double(TEXT("reference_map_yaw_rad"), 0.0);
+  S.MapConfig.reference_carla_base_x = Double(TEXT("reference_carla_base_x"), 0.0);
+  S.MapConfig.reference_carla_base_y = Double(TEXT("reference_carla_base_y"), 0.0);
+  S.MapConfig.reference_carla_base_z = Double(TEXT("reference_carla_base_z"), 0.0);
+  S.MapConfig.reference_carla_base_yaw = Double(TEXT("reference_carla_base_yaw_rad"), 0.0);
+  S.MapConfig.map_to_carla_scale = Double(TEXT("map_to_carla_scale"), 1.0);
+  S.MapConfig.map_to_carla_xy_yaw = Double(TEXT("map_to_carla_xy_yaw_rad"), 0.0);
+  S.MapConfig.map_to_carla_yaw = Double(TEXT("map_to_carla_yaw_rad"), 0.0);
+
+  // The visibility topic includes the detection decision even when detections are off.
+  if (S.Topics.detected_objects.empty() && S.Topics.object_visibility.empty())
+  {
+    return;
+  }
+  S.NoiseSeed = static_cast<uint64>(BP::RetrieveActorAttributeToInt(TEXT("noise_seed"), A, 0));
   const FString ModelKind = Str(TEXT("detection_model"), TEXT("passthrough")).ToLower();
-  S.Model = ao::DetectionModel{};
   S.Model.min_points = Double(TEXT("detection_min_points"), 1.0);
   S.PointsScale = FMath::Max(0.0, Double(TEXT("detection_points_scale"), 1.0));
   if (ModelKind == TEXT("lut") || ModelKind == TEXT("logistic"))
@@ -275,20 +302,6 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   S.Noise.position_stddev = FMath::Max(0.0, Double(TEXT("detection_position_stddev"), 0.0));
   S.Noise.missing_probability = FMath::Clamp(Double(TEXT("detection_missing_probability"), 0.0), 0.0, 1.0);
   S.DetectionDelay = FMath::Max(0.0, Double(TEXT("detection_publishing_delay"), 0.0));
-  S.GroundTruthDelay = FMath::Max(0.0, Double(TEXT("ground_truth_publishing_delay"), 0.0));
-  S.NoiseSeed = static_cast<uint64>(BP::RetrieveActorAttributeToInt(TEXT("noise_seed"), A, 0));
-
-  S.MapConfig.reference_map_x = Double(TEXT("reference_map_x"), 0.0);
-  S.MapConfig.reference_map_y = Double(TEXT("reference_map_y"), 0.0);
-  S.MapConfig.reference_map_z = Double(TEXT("reference_map_z"), 0.0);
-  S.MapConfig.reference_map_yaw = Double(TEXT("reference_map_yaw_rad"), 0.0);
-  S.MapConfig.reference_carla_base_x = Double(TEXT("reference_carla_base_x"), 0.0);
-  S.MapConfig.reference_carla_base_y = Double(TEXT("reference_carla_base_y"), 0.0);
-  S.MapConfig.reference_carla_base_z = Double(TEXT("reference_carla_base_z"), 0.0);
-  S.MapConfig.reference_carla_base_yaw = Double(TEXT("reference_carla_base_yaw_rad"), 0.0);
-  S.MapConfig.map_to_carla_scale = Double(TEXT("map_to_carla_scale"), 1.0);
-  S.MapConfig.map_to_carla_xy_yaw = Double(TEXT("map_to_carla_xy_yaw_rad"), 0.0);
-  S.MapConfig.map_to_carla_yaw = Double(TEXT("map_to_carla_yaw_rad"), 0.0);
 }
 
 void AAutowareObjectsSensor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -442,11 +455,22 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     return;  // the primary server publishes
   }
   FAutowareObjectsSensorState &S = *State;
-  if (S.Topics.ground_truth_objects.empty() && S.Topics.object_visibility.empty() &&
-      S.Topics.detected_objects.empty())
+  const bool bPublishTruth = !S.Topics.ground_truth_objects.empty();
+  const bool bPublishVisibility = !S.Topics.object_visibility.empty();
+  const bool bPublishDetections = !S.Topics.detected_objects.empty() && !S.bModelError;
+  if (!bPublishTruth && !bPublishVisibility && !bPublishDetections)
   {
     return;  // every output off: the sensor does nothing (and counts no returns)
   }
+#if defined(WITH_ROS2)
+  auto ROS2 = carla::ros2::ROS2::GetInstance();
+  if (!ROS2->IsEnabled())
+  {
+    return;
+  }
+#else
+  return;
+#endif
   const double Now = Episode.GetElapsedGameTime();
   const uint64 Frame = GFrameCounter;
   IRGLBackend *Backend = FRGLBackendRegistry::Get();
@@ -485,8 +509,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       }
       if (!Known->bCountingEnabledHere && !Lidar->IsRglVisibilityOnly() && Lidar->GetRGLSessionHandle() != nullptr)
       {
-        Backend->SetObjectHitCounting(Lidar->GetRGLSessionHandle(), true);
-        Known->bCountingEnabledHere = true;
+        Known->bCountingEnabledHere = Backend->SetObjectHitCounting(Lidar->GetRGLSessionHandle(), true);
       }
     }
   }
@@ -495,18 +518,9 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   FFrameSample Sample;
   Sample.Frame = Frame;
   Sample.SimTime = Now;
-  {
-    const double Whole = std::floor(Now);
-    Sample.StampSec = static_cast<int32>(Whole);
-    Sample.StampNsec = static_cast<uint32>(std::llround((Now - Whole) * 1.0e9) % 1000000000ll);
 #if defined(WITH_ROS2)
-    auto ROS2 = carla::ros2::ROS2::GetInstance();
-    if (ROS2->IsEnabled())
-    {
-      ROS2->GetFrameStamp(Sample.StampSec, Sample.StampNsec);
-    }
+  ROS2->GetFrameStamp(Sample.StampSec, Sample.StampNsec);
 #endif
-  }
   const FCarlaActor *SelfView = Episode.FindCarlaActor(this);
   const FTransform SelfWorld = SelfView != nullptr ? SelfView->GetActorGlobalTransform() : GetActorTransform();
   const FVector EgoLoc = SelfWorld.GetLocation();
@@ -664,7 +678,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   // goes ahead without it (lidars_counted < lidars_expected; objects get
   // NO_CAPTURE when no lidar delivered).
   const double Eps = 1.0e-4;
-  std::vector<uint64> ToSample;
+  const FFrameSample *Snapshot = nullptr;
   std::vector<ao::LidarCapture> Captures;
   if (LidarCount > 0)
   {
@@ -676,54 +690,37 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       Latest = std::max<uint64>(Latest, static_cast<uint64>(KV.second.frame));
     }
     const uint64 Candidate = S.Pending.empty() ? Frame : Latest;
-    double CandidateTime = -1.0;
-    for (const FFrameSample &F : S.Snapshots)
+    const auto It = std::find_if(S.Snapshots.rbegin(), S.Snapshots.rend(),
+        [Candidate](const FFrameSample &F) { return F.Frame == Candidate; });
+    if ((bAll || bTimeout) && It != S.Snapshots.rend() && It->SimTime >= S.NextSampleTime - Eps)
     {
-      if (F.Frame == Candidate)
-      {
-        CandidateTime = F.SimTime;
-      }
-    }
-    if ((bAll || bTimeout) && CandidateTime >= 0.0 && CandidateTime >= S.NextSampleTime - Eps)
-    {
-      ToSample.push_back(Candidate);
+      Snapshot = &*It;
       for (auto &KV : S.Pending)
       {
         Captures.push_back(std::move(KV.second));
       }
       S.Pending.clear();
     }
-    else if (bAll && CandidateTime < 0.0)
+    else if (bAll && It == S.Snapshots.rend())
     {
       S.Pending.clear();
     }
   }
   else if (Now >= S.NextSampleTime - Eps)
   {
-    ToSample.push_back(Frame);
+    Snapshot = &S.Snapshots.back();
   }
 
-  for (const uint64 SampleFrame : ToSample)
+  if (Snapshot != nullptr)
   {
-    const FFrameSample *Snapshot = nullptr;
-    for (const FFrameSample &F : S.Snapshots)
-    {
-      if (F.Frame == SampleFrame)
-      {
-        Snapshot = &F;
-      }
-    }
-    if (Snapshot == nullptr)
-    {
-      continue;
-    }
     ++S.SampleIndex;
     S.LastSampleTime = Snapshot->SimTime;
     S.NextSampleTime = Snapshot->SimTime + S.SamplePeriod;
 
     // Coverage of the RGL scene, to tell missing objects from occluded ones.
     TMap<uint32, FRGLActorCoverage> Coverage;
-    const bool bEvaluate = S.bLidarVisibility && LidarCount > 0 && Backend != nullptr;
+    const bool bNeedVisibility = bPublishVisibility || bPublishDetections || S.bGroundTruthVisibleOnly;
+    const bool bEvaluate = bNeedVisibility && S.bLidarVisibility && LidarCount > 0 && Backend != nullptr;
     if (bEvaluate)
     {
       Backend->GetActorCoverage(World, Coverage);
@@ -734,29 +731,38 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       CapturePtrs.push_back(&C);
     }
 
-    cmsg::TrackedObjects GroundTruth;
-    cmsg::ObjectLidarVisibilityArray Visibility;
-    cmsg::DetectedObjects Detected;
-    SetStamp(GroundTruth.header, Snapshot->StampSec, Snapshot->StampNsec);
-    SetStamp(Visibility.header, Snapshot->StampSec, Snapshot->StampNsec);
-    SetStamp(Detected.header, Snapshot->StampSec, Snapshot->StampNsec);
-    if (!Captures.empty())
+    FGroundTruthSample Truth;
+    std::optional<cmsg::DetectedObjects> Detected;
+    if (bPublishDetections)
     {
-      double T = Captures.front().scene_time;
-      for (const auto &C : Captures)
+      SetStamp(Detected.emplace().header, Snapshot->StampSec, Snapshot->StampNsec);
+    }
+    if (bPublishTruth)
+    {
+      SetStamp(Truth.Objects.emplace().header, Snapshot->StampSec, Snapshot->StampNsec);
+    }
+    if (bPublishVisibility)
+    {
+      auto &Visibility = Truth.Visibility.emplace();
+      SetStamp(Visibility.header, Snapshot->StampSec, Snapshot->StampNsec);
+      if (!Captures.empty())
       {
-        T = FMath::Max(T, C.scene_time);
+        double T = Captures.front().scene_time;
+        for (const auto &C : Captures)
+        {
+          T = FMath::Max(T, C.scene_time);
+        }
+        Visibility.capture_stamp.sec = static_cast<int32_t>(std::floor(T));
+        Visibility.capture_stamp.nanosec = static_cast<uint32_t>(std::llround((T - std::floor(T)) * 1.0e9) % 1000000000ll);
       }
-      Visibility.capture_stamp.sec = static_cast<int32_t>(std::floor(T));
-      Visibility.capture_stamp.nanosec = static_cast<uint32_t>(std::llround((T - std::floor(T)) * 1.0e9) % 1000000000ll);
+      else
+      {
+        Visibility.capture_stamp = Visibility.header.stamp;
+      }
+      Visibility.frame = Snapshot->Frame;
+      Visibility.lidars_expected = static_cast<uint16_t>(bEvaluate ? LidarCount : 0);
+      Visibility.lidars_counted = static_cast<uint16_t>(Captures.size());
     }
-    else
-    {
-      Visibility.capture_stamp = GroundTruth.header.stamp;
-    }
-    Visibility.frame = SampleFrame;
-    Visibility.lidars_expected = static_cast<uint16_t>(bEvaluate ? LidarCount : 0);
-    Visibility.lidars_counted = static_cast<uint16_t>(Captures.size());
 
     bool bRequestSync = false;
     for (const FObjectSample &O : Snapshot->Objects)
@@ -771,27 +777,13 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
           O.ActorId, bInScene, CapturePtrs, static_cast<uint16_t>(bEvaluate ? LidarCount : 0));
       if (Vis.status == ao::VisibilityStatus::NotInScene)
       {
-        Visibility.scene_incomplete = true;
+        if (Truth.Visibility)
+        {
+          Truth.Visibility->scene_incomplete = true;
+        }
         bRequestSync = true;
       }
 
-      // Simulated detection (independent of the ground truth filter).
-      double Points = std::numeric_limits<double>::quiet_NaN();
-      bool bEvaluable = true;
-      switch (Vis.status)
-      {
-        case ao::VisibilityStatus::Visible:
-        case ao::VisibilityStatus::NoReturns:
-          // Returns the detector would see: the simulated lidars' returns times the
-          // share the real sensing pipeline keeps (driver downsampling, filters).
-          Points = Vis.estimated_full_points * S.PointsScale;
-          break;
-        case ao::VisibilityStatus::NotEvaluated:
-          break;  // clairvoyant
-        default:
-          bEvaluable = S.bUnknownAssumeVisible;  // visibility unknown
-          break;
-      }
       const auto PreviousDuplicates = S.Identity.duplicates;
       const std::array<uint8_t, 16> Uuid = S.Identity.Get(Episode.GetId(), O.ActorId, O.RoleName);
       if (S.Identity.duplicates != PreviousDuplicates)
@@ -799,25 +791,51 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
         UE_LOG(LogCarla, Warning, TEXT("autoware_objects: duplicate role name for actor %u, uuid_role_duplicates=%llu"),
             O.ActorId, static_cast<unsigned long long>(S.Identity.duplicates));
       }
-      ao::Rng Rng(ao::ObjectSampleSeed(S.NoiseSeed, Uuid, S.SampleIndex));
-      ao::DetectionDecision Decision = ao::DecideDetection(
-          S.Model, S.Noise, Rng, O.Label, Points, O.DistanceXY, bEvaluable,
-          S.bPersistence ? &S.Persistence : nullptr, O.ActorId, Snapshot->SimTime);
-      // Outside the detector's output range (base_link frame): never detected.
+
+      // Visibility also reports the model decision, even without a detection publisher.
+      ao::DetectionDecision Decision;
+      bool bEvaluable = false;
+      if (Detected || (Truth.Visibility && !S.bModelError))
       {
-        const double Dx = O.X - Snapshot->Ego.x;
-        const double Dy = O.Y - Snapshot->Ego.y;
-        double Bx = 0.0, By = 0.0;
-        ao::MapToBody(Snapshot->Ego.yaw, Dx, Dy, Bx, By);
-        if (!S.Model.InOutputRange(Bx, By, O.Z - Snapshot->Ego.z))
+        double Points = std::numeric_limits<double>::quiet_NaN();
+        bEvaluable = true;
+        switch (Vis.status)
         {
-          Decision.detected = false;
-          Decision.probability = 0.0;
-          S.Persistence.Record(O.ActorId, Snapshot->SimTime, false);
+          case ao::VisibilityStatus::Visible:
+          case ao::VisibilityStatus::NoReturns:
+            // Returns the detector would see: the simulated lidars' returns times the
+            // share the real sensing pipeline keeps (driver downsampling, filters).
+            Points = Vis.estimated_full_points * S.PointsScale;
+            break;
+          case ao::VisibilityStatus::NotEvaluated:
+            break;  // clairvoyant
+          default:
+            bEvaluable = S.bUnknownAssumeVisible;  // visibility unknown
+            break;
+        }
+        ao::Rng Rng(ao::ObjectSampleSeed(S.NoiseSeed, Uuid, S.SampleIndex));
+        Decision = ao::DecideDetection(
+            S.Model, S.Noise, Rng, O.Label, Points, O.DistanceXY, bEvaluable,
+            S.bPersistence ? &S.Persistence : nullptr, O.ActorId, Snapshot->SimTime);
+        // Outside the detector's output range (base_link frame): never detected.
+        if (!S.Model.output_range_base_link.empty())
+        {
+          const double Dx = O.X - Snapshot->Ego.x;
+          const double Dy = O.Y - Snapshot->Ego.y;
+          double Bx = 0.0, By = 0.0;
+          ao::MapToBody(Snapshot->Ego.yaw, Dx, Dy, Bx, By);
+          if (!S.Model.InOutputRange(Bx, By, O.Z - Snapshot->Ego.z))
+          {
+            Decision.detected = false;
+            Decision.probability = 0.0;
+            if (S.bPersistence)
+            {
+              S.Persistence.Record(O.ActorId, Snapshot->SimTime, false);
+            }
+          }
         }
       }
-      const bool bDetected = Decision.detected && !S.bModelError;
-      if (bDetected)
+      if (Detected && Decision.detected)
       {
         cmsg::DetectedObject D;
         D.existence_probability = 1.0f;
@@ -833,7 +851,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
         D.kinematics.has_twist = O.Kinematics.origin != ao::KinematicsEstimate::Origin::None;
         D.kinematics.has_twist_covariance = false;
         SetShape(D.shape, O);
-        Detected.objects.push_back(std::move(D));
+        Detected->objects.push_back(std::move(D));
       }
 
       // Ground truth.
@@ -841,72 +859,77 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       {
         continue;
       }
-      cmsg::TrackedObject T;
-      T.object_id.uuid = Uuid;
-      T.existence_probability = 1.0f;
-      cmsg::ObjectClassification C;
-      C.label = O.Label;
-      C.probability = 1.0f;
-      T.classification.push_back(C);
-      SetPose(T.kinematics.pose_with_covariance, O.X, O.Y, O.Z, O.Yaw);
-      SetTwist(T.kinematics.twist_with_covariance, O);
-      if (O.Kinematics.has_acceleration)
+      if (Truth.Objects)
       {
-        double Ax = 0.0, Ay = 0.0;
-        ao::MapToBody(O.Yaw, O.Kinematics.ax, O.Kinematics.ay, Ax, Ay);
-        T.kinematics.acceleration_with_covariance.accel.linear.x = Ax;
-        T.kinematics.acceleration_with_covariance.accel.linear.y = Ay;
-        T.kinematics.acceleration_with_covariance.accel.linear.z = O.Kinematics.az;
+        cmsg::TrackedObject T;
+        T.object_id.uuid = Uuid;
+        T.existence_probability = 1.0f;
+        cmsg::ObjectClassification C;
+        C.label = O.Label;
+        C.probability = 1.0f;
+        T.classification.push_back(C);
+        SetPose(T.kinematics.pose_with_covariance, O.X, O.Y, O.Z, O.Yaw);
+        SetTwist(T.kinematics.twist_with_covariance, O);
+        if (O.Kinematics.has_acceleration)
+        {
+          double Ax = 0.0, Ay = 0.0;
+          ao::MapToBody(O.Yaw, O.Kinematics.ax, O.Kinematics.ay, Ax, Ay);
+          T.kinematics.acceleration_with_covariance.accel.linear.x = Ax;
+          T.kinematics.acceleration_with_covariance.accel.linear.y = Ay;
+          T.kinematics.acceleration_with_covariance.accel.linear.z = O.Kinematics.az;
+        }
+        T.kinematics.orientation_availability = cmsg::TrackedObjectKinematics::AVAILABLE;
+        T.kinematics.is_stationary = false;
+        SetShape(T.shape, O);
+        Truth.Objects->objects.push_back(std::move(T));
       }
-      T.kinematics.orientation_availability = cmsg::TrackedObjectKinematics::AVAILABLE;
-      T.kinematics.is_stationary = false;
-      SetShape(T.shape, O);
-
-      cmsg::ObjectLidarVisibility V;
-      V.object_id = T.object_id;
-      V.actor_id = O.ActorId;
-      V.status = static_cast<uint8_t>(Vis.status);
-      V.source = static_cast<uint8_t>(Vis.source);
-      V.observed_points = Vis.observed_points;
-      V.ray_sampling_ratio = static_cast<float>(Vis.sampling_ratio);
-      V.estimated_full_points = static_cast<float>(Vis.estimated_full_points);
-      V.lidars_counted = Vis.captures;
-      V.distance_m = static_cast<float>(O.DistanceXY);
-      V.detection_evaluated = bEvaluable && !S.bModelError;
-      V.detection_probability = V.detection_evaluated
-          ? static_cast<float>(Decision.probability) : std::numeric_limits<float>::quiet_NaN();
-      V.detected = bDetected;
-
-      GroundTruth.objects.push_back(std::move(T));
-      Visibility.objects.push_back(std::move(V));
+      if (Truth.Visibility)
+      {
+        cmsg::ObjectLidarVisibility V;
+        V.object_id.uuid = Uuid;
+        V.actor_id = O.ActorId;
+        V.status = static_cast<uint8_t>(Vis.status);
+        V.source = static_cast<uint8_t>(Vis.source);
+        V.observed_points = Vis.observed_points;
+        V.ray_sampling_ratio = static_cast<float>(Vis.sampling_ratio);
+        V.estimated_full_points = static_cast<float>(Vis.estimated_full_points);
+        V.lidars_counted = Vis.captures;
+        V.distance_m = static_cast<float>(O.DistanceXY);
+        V.detection_evaluated = bEvaluable;
+        V.detection_probability = V.detection_evaluated
+            ? static_cast<float>(Decision.probability) : std::numeric_limits<float>::quiet_NaN();
+        V.detected = Decision.detected;
+        Truth.Visibility->objects.push_back(std::move(V));
+      }
     }
     if (bRequestSync && S.bRequestSceneSync && Backend != nullptr)
     {
       Backend->RequestSceneSync(World);
     }
-    if (!S.Topics.detected_objects.empty() && !S.bModelError)
+    if (Detected)
     {
-      S.DetectedQueue.Push(Snapshot->SimTime, std::move(Detected));
+      S.DetectedQueue.Push(Snapshot->SimTime, std::move(*Detected));
     }
-    S.GroundTruthQueue.Push(Snapshot->SimTime, std::make_pair(std::move(GroundTruth), std::move(Visibility)));
+    if (Truth.Objects || Truth.Visibility)
+    {
+      S.GroundTruthQueue.Push(Snapshot->SimTime, std::move(Truth));
+    }
   }
 
-  // ---- publish what is due ----
-  auto Detections = S.DetectedQueue.PopReady(Now, S.DetectionDelay);
-  auto Truths = S.GroundTruthQueue.PopReady(Now, S.GroundTruthDelay);
 #if defined(WITH_ROS2)
-  if (auto ROS2 = carla::ros2::ROS2::GetInstance(); ROS2->IsEnabled())
+  if (bPublishDetections)
   {
-    for (auto &D : Detections)
+    for (auto &D : S.DetectedQueue.PopReady(Now, S.DetectionDelay))
     {
       ROS2->ProcessAutowareObjects(this, S.Topics, &D, nullptr, nullptr);
     }
-    for (auto &GT : Truths)
+  }
+  if (bPublishTruth || bPublishVisibility)
+  {
+    for (auto &GT : S.GroundTruthQueue.PopReady(Now, S.GroundTruthDelay))
     {
-      ROS2->ProcessAutowareObjects(this, S.Topics,
-          nullptr,
-          S.Topics.ground_truth_objects.empty() ? nullptr : &GT.first,
-          S.Topics.object_visibility.empty() ? nullptr : &GT.second);
+      ROS2->ProcessAutowareObjects(this, S.Topics, nullptr,
+          GT.Objects ? &*GT.Objects : nullptr, GT.Visibility ? &*GT.Visibility : nullptr);
     }
   }
 #endif

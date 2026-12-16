@@ -161,7 +161,7 @@ public:
     virtual void SetAuditParent(FRGLSessionHandle Handle, AActor* RootParent) override;
 
     // tier4: object-level returns
-    virtual void SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable) override;
+    virtual bool SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable) override;
     virtual bool GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) const override;
     virtual void GetActorCoverage(UWorld* World, TMap<uint32, FRGLActorCoverage>& Out) const override;
     virtual bool GetSceneDiagnostics(UWorld* World, FRGLSceneDiagnostics& Out) const override;

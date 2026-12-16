@@ -135,7 +135,8 @@ public:
     /// Count the returns per CARLA actor in every capture of this session from now on (full-resolution
     /// sessions; visibility-only sessions always count). Adds an ENTITY_ID yield to the existing graph:
     /// the point cloud outputs and the traced rays are unchanged. Off by default.
-    virtual void SetObjectHitCounting(FRGLSessionHandle /*Handle*/, bool /*bEnable*/) {}
+    /// Returns true if the requested state is active, false if the caller should retry.
+    virtual bool SetObjectHitCounting(FRGLSessionHandle /*Handle*/, bool /*bEnable*/) { return false; }
     /// The returns per actor of the session's latest counted capture; false if there is none yet.
     virtual bool GetObjectHits(FRGLSessionHandle /*Handle*/, FRGLObjectHits& /*Out*/) const { return false; }
     /// CARLA actor id -> coverage, for every actor that has entities or expected skeletal components in the

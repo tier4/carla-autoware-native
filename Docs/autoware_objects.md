@@ -10,7 +10,9 @@ perception topics, in the Autoware `map` frame:
 | `/perception/object_recognition/detection/objects` | `autoware_perception_msgs/DetectedObjects` | **off** | Simulated detections: a detection model applied to the ground truth, with noise, misses and delay |
 
 All three use RELIABLE / VOLATILE / KEEP_LAST 1, as Autoware's perception topics. The ground truth
-never goes through the detection model, its noise or its misses.
+never goes through the detection model, its noise or its misses. Each output is built and queued
+only when enabled. Visibility includes a detection decision, so enabling it also evaluates the
+model. Ground truth alone skips model loading and evaluation.
 
 - [Spawning](#spawning)
 - [Attributes](#attributes)

@@ -517,7 +517,10 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
         TestNull(FString::Printf(TEXT("%s: ratio 0 rejected"), Timing), Bad);
         TestNull(FString::Printf(TEXT("%s: unknown sampling rejected"), Timing), BadS);
         if (!TestTrue(FString::Printf(TEXT("%s: sessions"), Timing), Full && Off && VisAll && VisLat && VisAz && VisCh)) return;
-        Backend.SetObjectHitCounting(Full, true);
+        TestFalse(TEXT("invalid session cannot count"), Backend.SetObjectHitCounting(nullptr, true));
+        TestTrue(TEXT("enable counting"), Backend.SetObjectHitCounting(Full, true));
+        TestTrue(TEXT("already enabled"), Backend.SetObjectHitCounting(Full, true));
+        TestFalse(TEXT("visibility only always counts"), Backend.SetObjectHitCounting(VisAll, false));
 
         // The boxes in the scene whatever Update()'s once-per-frame guard decides inside Tick().
         SM.RegisterSensor(Full, SensorCm, 7000.f, T);
@@ -565,7 +568,7 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
         TestTrue(FString::Printf(TEXT("%s: one frame, one scene time"), Timing), bSameFrame && FMath::IsNearlyEqual(HFull.SceneTimeSeconds, T));
 
         // Counting off: the latest capture stays, a new tick adds none.
-        Backend.SetObjectHitCounting(Full, false);
+        TestTrue(TEXT("disable counting"), Backend.SetObjectHitCounting(Full, false));
         SM.AllowUpdateThisFrame_ForTest();
         Backend.Tick(Full, SensorTf, 0.1f, Angle[0], false, false);
         FRGLObjectHits After;
