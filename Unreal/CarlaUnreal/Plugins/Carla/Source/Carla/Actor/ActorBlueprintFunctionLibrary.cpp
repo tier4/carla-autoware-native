@@ -1932,6 +1932,23 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
     RglUdpHesaiPandarDriver.RecommendedValues = { TEXT("false") };
     RglUdpHesaiPandarDriver.bRestrictToRecommended = false;
 
+    // tier4: visibility-only lidar (object-level returns on a subset of the rays, no point cloud output).
+    FActorVariation RglVisibilityOnly;
+    RglVisibilityOnly.Id = TEXT("rgl_visibility_only");
+    RglVisibilityOnly.Type = EActorAttributeType::Bool;
+    RglVisibilityOnly.RecommendedValues = { TEXT("false") };
+    RglVisibilityOnly.bRestrictToRecommended = false;
+    FActorVariation RglVisibilityRayRatio;
+    RglVisibilityRayRatio.Id = TEXT("rgl_visibility_ray_ratio");
+    RglVisibilityRayRatio.Type = EActorAttributeType::Float;
+    RglVisibilityRayRatio.RecommendedValues = { TEXT("0.1") };
+    RglVisibilityRayRatio.bRestrictToRecommended = false;
+    FActorVariation RglVisibilitySampling;
+    RglVisibilitySampling.Id = TEXT("rgl_visibility_sampling");
+    RglVisibilitySampling.Type = EActorAttributeType::String;
+    RglVisibilitySampling.RecommendedValues = { TEXT("lattice"), TEXT("azimuth"), TEXT("channel") };
+    RglVisibilitySampling.bRestrictToRecommended = true;
+
     Definition.Variations.Append({
       Channels,
       Range,
@@ -1987,7 +2004,10 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
       RglUdpDestPort,
       RglUdpHesaiUdpSequence,
       RglUdpHesaiBlockage,
-      RglUdpHesaiPandarDriver});
+      RglUdpHesaiPandarDriver,
+      RglVisibilityOnly,
+      RglVisibilityRayRatio,
+      RglVisibilitySampling});
   }
   else
   {
@@ -3311,6 +3331,13 @@ void UActorBlueprintFunctionLibrary::SetLidar(
       "rgl_udp_hesai_blockage_detection", Description.Variations, false);
   Lidar.UdpHesaiPandarDriverCompat = RetrieveActorAttributeToBool(
       "rgl_udp_hesai_pandar_driver_compat", Description.Variations, false);
+  // tier4: visibility-only lidar (validated when its RGL session is created)
+  Lidar.RglVisibilityOnly = RetrieveActorAttributeToBool(
+      "rgl_visibility_only", Description.Variations, false);
+  Lidar.RglVisibilityRayRatio = RetrieveActorAttributeToFloat(
+      "rgl_visibility_ray_ratio", Description.Variations, 0.1f);
+  Lidar.RglVisibilitySampling = RetrieveActorAttributeToString(
+      "rgl_visibility_sampling", Description.Variations, TEXT("lattice"));
 }
 
 void UActorBlueprintFunctionLibrary::SetGnss(

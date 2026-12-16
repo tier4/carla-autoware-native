@@ -167,6 +167,12 @@ void ARGLLidar::PostPhysTick(UWorld* World, ELevelTick TickType, float DeltaSeco
     const float EffectiveDelta = (SensorTickInterval > 0.0f) ? SensorTickInterval : DeltaSeconds;
     SimulateLidar(EffectiveDelta);
 
+    // tier4: a visibility-only lidar has no point cloud: nothing to draw or to send.
+    if (Description.RglVisibilityOnly)
+    {
+        return;
+    }
+
     // Draw debug points in UE5 viewport (game thread, safe)
     if (bRglShowLidarPoints)
     {
@@ -207,9 +213,20 @@ void ARGLLidar::CreateRGLGraph()
 
     FRGLSessionConfig Config;
     Config.LidarDesc = Description;
+    Config.SensorName = GetName();
+    if (auto RoleAttr = GetAttribute(TEXT("role_name")); RoleAttr.has_value()) Config.SensorRole = RoleAttr->Value;
 
     auto TopicAttr = GetAttribute(TEXT("rgl_lidar_topic_name"));
     if (TopicAttr.has_value()) Config.Ros2Topic = TopicAttr->Value;
+
+    // tier4: a visibility-only lidar traces a subset of its rays and only counts the returns per object: no ROS 2 or UDP.
+    Config.bVisibilityOnly = Description.RglVisibilityOnly;
+    Config.VisibilityRayRatio = Description.RglVisibilityRayRatio;
+    Config.VisibilitySampling = Description.RglVisibilitySampling;
+    if (Config.bVisibilityOnly)
+    {
+        Config.Ros2Topic.Empty();
+    }
 
 #if defined(WITH_ROS2)
     // The RGL-native ROS 2 point cloud is stamped inside RGL and does not go
@@ -297,7 +314,7 @@ void ARGLLidar::SimulateLidar(float DeltaSeconds)
     // ROS visibility of the stream (on by default, ROS2TopicVisibility) therefore
     // must not count as a listener: it would read every point back from the GPU and
     // repack it each scan for nobody.
-    const bool bNeedResults = AreStreamClientsListening() || bRglShowLidarPoints;
+    const bool bNeedResults = !Description.RglVisibilityOnly && (AreStreamClientsListening() || bRglShowLidarPoints);
 
     if (RglSelfCutoutRadius > 0.0f)
     {
@@ -313,7 +330,7 @@ void ARGLLidar::SimulateLidar(float DeltaSeconds)
         DeltaSeconds,
         CurrentHorizontalAngle,
         bNeedResults,
-        bRglShowLidarPoints);
+        bNeedResults && bRglShowLidarPoints);
 
     if (!bNeedResults || Result.TotalHits <= 0) return;
 
