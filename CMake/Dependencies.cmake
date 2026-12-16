@@ -155,6 +155,8 @@ set (
   geometry
   container
   variant2
+  json
+  uuid
   gil
 )
 set (

@@ -7,8 +7,7 @@
 // tier4: engine-independent parts of sensor.other.autoware_objects (object
 // ground truth and simulated object detection for Autoware): classification,
 // object identity, kinematics from successive poses, LiDAR visibility
-// aggregation and the publishing delay queue. Header-only, so the LibCarla
-// unit tests exercise exactly what the Unreal sensor runs.
+// aggregation and the publishing delay queue.
 
 #pragma once
 
@@ -24,8 +23,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include "carla/ros2/AutowareObjectsUtil.h"
 
 namespace carla {
 namespace ros2 {
@@ -50,23 +47,6 @@ enum Label : uint8_t {
   OVER_DRIVABLE = 10u,
   UNDER_DRIVABLE = 11u,
 };
-
-inline const char *LabelName(uint8_t label) {
-  switch (label) {
-    case CAR: return "CAR";
-    case TRUCK: return "TRUCK";
-    case BUS: return "BUS";
-    case TRAILER: return "TRAILER";
-    case MOTORCYCLE: return "MOTORCYCLE";
-    case BICYCLE: return "BICYCLE";
-    case PEDESTRIAN: return "PEDESTRIAN";
-    case ANIMAL: return "ANIMAL";
-    case HAZARD: return "HAZARD";
-    case OVER_DRIVABLE: return "OVER_DRIVABLE";
-    case UNDER_DRIVABLE: return "UNDER_DRIVABLE";
-    default: return "UNKNOWN";
-  }
-}
 
 inline std::string ToLower(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(),
@@ -224,6 +204,8 @@ inline bool IsDefaultRoleName(const std::string &role_name) {
   const std::string r = ToLower(Trim(role_name));
   return r.empty() || r == "autopilot" || r == "pedestrian" || r == "prop" || r == "default";
 }
+
+std::array<uint8_t, 16> Uuid5(const std::array<uint8_t, 16> &ns, const std::string &name);
 
 /// Deterministic name-based UUID (version 5, SHA-1) in a fixed namespace
 /// (9a3f5a8e-63d7-5b55-9a51-2f0a1d6c8e41).

@@ -9,19 +9,16 @@
 // class, LiDAR point count and distance, then applies the position noise and
 // the random misses of scenario_simulator_v2 (noise model v1). Kept apart from
 // the ground truth: the ground truth never goes through this model.
-// Header-only.
 
 #pragma once
 
 #include "carla/ros2/AutowareObjects.h"
-
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -124,7 +121,6 @@ struct DetectionLut {
   std::vector<double> distance_edges;  // m, ascending, >= 2 values
   std::vector<double> points_edges;    // full-resolution points, ascending, >= 2 values
   std::vector<double> probability;     // [distance bin][points bin], row-major
-  std::vector<double> samples;         // same shape (optional)
 
   std::size_t DistanceBins() const { return distance_edges.size() - 1u; }
   std::size_t PointsBins() const { return points_edges.size() - 1u; }
@@ -144,9 +140,6 @@ struct DetectionLut {
     }
     if (probability.size() != DistanceBins() * PointsBins()) {
       return fail("probability has the wrong shape");
-    }
-    if (!samples.empty() && samples.size() != probability.size()) {
-      return fail("samples has the wrong shape");
     }
     for (double p : probability) {
       if (!(p >= 0.0 && p <= 1.0)) {
@@ -338,159 +331,11 @@ private:
 // JSON tables (schema "carla_autoware_detection_model/v1")
 // ===========================================================================
 
-namespace detail {
-
-inline std::vector<double> ReadVector(const JsonValue &node) {
-  if (node.type != JsonValue::Type::Array) {
-    throw std::runtime_error("expected an array");
-  }
-  std::vector<double> v;
-  v.reserve(node.array.size());
-  for (const auto &e : node.array) {
-    v.push_back(e.AsNumber());
-  }
-  return v;
-}
-
-inline std::vector<double> ReadMatrix(const JsonValue &node, std::size_t &rows, std::size_t &cols) {
-  if (node.type != JsonValue::Type::Array) {
-    throw std::runtime_error("expected an array of rows");
-  }
-  std::vector<double> v;
-  rows = 0u;
-  cols = 0u;
-  for (const auto &row : node.array) {
-    const std::vector<double> r = ReadVector(row);
-    if (rows == 0u) {
-      cols = r.size();
-    } else if (r.size() != cols) {
-      throw std::runtime_error("ragged matrix");
-    }
-    v.insert(v.end(), r.begin(), r.end());
-    ++rows;
-  }
-  return v;
-}
-
-inline std::string StringOr(const JsonValue &root, const std::string &key, const std::string &fallback) {
-  const JsonValue *v = root.Find(key);
-  return v == nullptr ? fallback : v->AsString();
-}
-
-inline double NumberOr(const JsonValue &root, const std::string &key, double fallback) {
-  const JsonValue *v = root.Find(key);
-  return v == nullptr ? fallback : v->AsNumber();
-}
-
-}  // namespace detail
-
 /// Parses a detection model file. `kind` selects which part of the file is
 /// used ("lut" or "logistic"). Returns false with a message on any schema
 /// error; `out` is then left unchanged.
-inline bool ParseDetectionModelJson(const std::string &json, DetectionModelKind kind,
-    DetectionModel &out, std::string &error) {
-  try {
-    const JsonValue root = JsonReader::Parse(json);
-    if (root.type != JsonValue::Type::Object) {
-      error = "the file is not a JSON object";
-      return false;
-    }
-    const std::string schema = detail::StringOr(root, "schema", "");
-    if (schema != "carla_autoware_detection_model/v1") {
-      error = "unsupported schema '" + schema + "'";
-      return false;
-    }
-    DetectionModel model;
-    model.kind = kind;
-    model.description = detail::StringOr(root, "description", "");
-    model.bilinear = detail::StringOr(root, "interpolation", "nearest") == "bilinear";
-    if (const JsonValue *fb = root.Find("class_fallbacks")) {
-      for (const auto &entry : fb->object) {
-        uint8_t from = 0u, to = 0u;
-        if (!LabelFromName(entry.first, from) || !LabelFromName(entry.second.AsString(), to)) {
-          error = "bad class_fallbacks entry '" + entry.first + "'";
-          return false;
-        }
-        model.fallbacks[from] = to;
-      }
-    }
-    if (const JsonValue *persistence = root.Find("persistence")) {
-      for (const auto &entry : persistence->At("tau_s").object) {
-        uint8_t label = 0u;
-        if (!LabelFromName(entry.first, label) || entry.second.AsNumber() < 0.0) {
-          error = "bad persistence.tau_s entry '" + entry.first + "'";
-          return false;
-        }
-        model.persistence_tau[label] = entry.second.AsNumber();
-      }
-    }
-    if (const JsonValue *range = root.Find("output_range_base_link_m")) {
-      model.output_range_base_link = detail::ReadVector(*range);
-      if (model.output_range_base_link.size() != 6u) {
-        error = "output_range_base_link_m needs 6 values (x_min, y_min, z_min, x_max, y_max, z_max)";
-        return false;
-      }
-    }
-    if (kind == DetectionModelKind::Lut) {
-      for (const auto &entry : root.At("classes").object) {
-        uint8_t label = 0u;
-        if (!LabelFromName(entry.first, label)) {
-          error = "unknown class '" + entry.first + "'";
-          return false;
-        }
-        DetectionLut t;
-        t.distance_edges = detail::ReadVector(entry.second.At("distance_edges_m"));
-        t.points_edges = detail::ReadVector(entry.second.At("points_edges"));
-        std::size_t rows = 0u, cols = 0u;
-        t.probability = detail::ReadMatrix(entry.second.At("probability"), rows, cols);
-        if (rows + 1u != t.distance_edges.size() || cols + 1u != t.points_edges.size()) {
-          error = "class " + entry.first + ": probability shape does not match the edges";
-          return false;
-        }
-        if (const JsonValue *s = entry.second.Find("samples")) {
-          t.samples = detail::ReadMatrix(*s, rows, cols);
-        }
-        std::string why;
-        if (!t.Valid(&why)) {
-          error = "class " + entry.first + ": " + why;
-          return false;
-        }
-        model.lut[label] = std::move(t);
-      }
-      if (model.lut.empty()) {
-        error = "no class tables";
-        return false;
-      }
-    } else if (kind == DetectionModelKind::Logistic) {
-      const JsonValue *node = root.Find("logistic");
-      if (node == nullptr || node->type != JsonValue::Type::Object) {
-        error = "the file has no logistic model";
-        return false;
-      }
-      for (const auto &entry : node->object) {
-        uint8_t label = 0u;
-        if (!LabelFromName(entry.first, label)) {
-          error = "unknown class '" + entry.first + "'";
-          return false;
-        }
-        DetectionLogistic m;
-        m.intercept = entry.second.At("intercept").AsNumber();
-        m.coef_log1p_points = detail::NumberOr(entry.second, "coef_log1p_points", 0.0);
-        m.coef_distance_m = detail::NumberOr(entry.second, "coef_distance_m", 0.0);
-        m.coef_interaction = detail::NumberOr(entry.second, "coef_interaction", 0.0);
-        model.logistic[label] = m;
-      }
-    } else {
-      error = "a passthrough model has no file";
-      return false;
-    }
-    out = std::move(model);
-    return true;
-  } catch (const std::exception &e) {
-    error = e.what();
-    return false;
-  }
-}
+bool ParseDetectionModelJson(const std::string &json, DetectionModelKind kind,
+    DetectionModel &out, std::string &error);
 
 // ===========================================================================
 // Detection of one sample

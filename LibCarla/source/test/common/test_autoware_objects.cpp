@@ -401,6 +401,9 @@ TEST(autoware_detection_model, schema_errors) {
   std::string error;
   EXPECT_FALSE(ParseDetectionModelJson("{}", DetectionModelKind::Lut, m, error));
   EXPECT_FALSE(ParseDetectionModelJson("not json", DetectionModelKind::Lut, m, error));
+  EXPECT_FALSE(ParseDetectionModelJson(
+      R"({"schema":"carla_autoware_detection_model/v1","logistic":{}})",
+      DetectionModelKind::Logistic, m, error));
   std::string bad = kModelJson;
   bad.replace(bad.find("[[0.1]]"), 7, "[[1.5]]");
   EXPECT_FALSE(ParseDetectionModelJson(bad, DetectionModelKind::Lut, m, error));
