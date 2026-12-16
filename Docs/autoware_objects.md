@@ -125,6 +125,11 @@ filtered by the Autoware LiDAR driver (crop box, min/max range).
   (`detection_model_file`, `interpolation` `nearest` or `bilinear`, `class_fallbacks`).
 - `logistic`: per-class `sigmoid(b0 + b1 log1p(points) + b2 distance + b3 log1p(points) distance)`.
 
+Without a point count (no LiDAR source, or `detection_unknown_visibility=assume_visible` for an object
+whose visibility is unknown) `lut` reads the top points bin, so only distance, class and output range
+matter. A class listed in `class_fallbacks` uses the table of the class it names, even when the file
+carries one of its own.
+
 A real detector's misses are not independent from one sample to the next: an object it missed is
 likely missed again shortly after. With `persistence.tau_s` in the model file, each object's detection
 follows a two-state Markov chain whose stationary probability is the model's p:
