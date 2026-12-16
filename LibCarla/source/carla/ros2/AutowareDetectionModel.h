@@ -17,6 +17,7 @@
 
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -80,6 +81,26 @@ private:
   static uint64_t Rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
   uint64_t _s[4] = {0u, 0u, 0u, 0u};
 };
+
+/// Seed of the random stream of one object in one sample: a function of the
+/// sensor seed, the object's UUID and the sample index only, so an object's
+/// draws do not depend on which other objects exist or on the order they are
+/// visited in, and a run with the same seed, identities and sample sequence
+/// reproduces them exactly.
+inline uint64_t ObjectSampleSeed(uint64_t seed, const std::array<uint8_t, 16> &uuid, uint64_t sample_index) {
+  const auto mix = [](uint64_t z) {
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+  };
+  uint64_t lo = 0u, hi = 0u;
+  for (int i = 0; i < 8; ++i) {
+    lo |= static_cast<uint64_t>(uuid[i]) << (8 * i);
+    hi |= static_cast<uint64_t>(uuid[8 + i]) << (8 * i);
+  }
+  return mix(mix(mix(seed) ^ lo) ^ hi) ^ mix(sample_index + 0x632BE59BD9B4E019ull);
+}
 
 // ===========================================================================
 // Detection probability models

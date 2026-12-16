@@ -637,6 +637,7 @@ std::shared_ptr<BasePublisher> ROS2::GetOrCreateSensor(
     case ESensors::WorldObserver:
     case ESensors::CameraGBufferUint8:
     case ESensors::CameraGBufferFloat:
+    case ESensors::AutowareObjectsSensor:  // tier4: publishes through ProcessAutowareObjects
       // Sensors without a publisher on ue5-dev today; the dispatch in
       // ProcessDataFrom* logs and exits cleanly.
       return nullptr;

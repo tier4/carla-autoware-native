@@ -337,58 +337,71 @@ inline double WrapAngle(double a) {
 /// set_transform and without physics, whose engine velocity is zero or stale).
 /// - First sample of an actor (or after a reset): no velocity (Origin::None).
 /// - dt <= min_dt (same or older time): the previous estimate is kept.
-/// - Implied speed above max_speed (a teleport) or a gap longer than max_gap:
-///   the history restarts at this sample (Origin::None).
-/// - Yaw differences are wrapped to (-pi, pi].
-/// Acceleration is the finite difference of two successive velocity estimates.
+/// - A step whose implied speed is above max_speed (a teleport) or a gap
+///   longer than max_gap restarts the history at this sample (Origin::None).
+/// - The difference spans at least `window` seconds of history when that much
+///   is available (0: the previous sample), so a pose applied a frame late
+///   does not show up as a doubled and a zero speed.
+/// - Yaw differences are wrapped to (-pi, pi] step by step.
+/// Acceleration is the difference of the velocity estimates over the same span.
 class KinematicsTracker {
 public:
   struct Config {
     double min_dt = 1.0e-4;
     double max_gap = 1.0;
     double max_speed = 120.0;  // m/s
+    double window = 0.0;       // s
   };
 
   KinematicsTracker() = default;
   explicit KinematicsTracker(const Config &config) : _config(config) {}
 
+  void SetWindow(double window) { _config.window = std::max(0.0, window); }
+
   KinematicsEstimate Update(uint32_t actor_id, const PoseSample &pose) {
     auto it = _states.find(actor_id);
     if (it == _states.end()) {
       State state;
-      state.last = pose;
-      _states.emplace(actor_id, state);
+      state.history.push_back(Entry{pose, pose.yaw, KinematicsEstimate{}});
+      _states.emplace(actor_id, std::move(state));
       return KinematicsEstimate{};
     }
     State &state = it->second;
-    const double dt = pose.t - state.last.t;
+    const Entry &last = state.history.back();
+    const double dt = pose.t - last.pose.t;
     if (dt <= _config.min_dt) {
-      return state.estimate;  // same sample time: keep what we had
+      return last.estimate;  // same sample time: keep what we had
     }
-    const double dx = pose.x - state.last.x;
-    const double dy = pose.y - state.last.y;
-    const double dz = pose.z - state.last.z;
-    const double speed = std::sqrt(dx * dx + dy * dy + dz * dz) / dt;
-    if (dt > _config.max_gap || speed > _config.max_speed) {
-      state = State{};
-      state.last = pose;
+    const double dx = pose.x - last.pose.x;
+    const double dy = pose.y - last.pose.y;
+    const double dz = pose.z - last.pose.z;
+    if (dt > _config.max_gap || std::sqrt(dx * dx + dy * dy + dz * dz) / dt > _config.max_speed) {
+      state.history.clear();
+      state.history.push_back(Entry{pose, pose.yaw, KinematicsEstimate{}});
       ++resets;
       return KinematicsEstimate{};
     }
+    const double unwrapped = last.unwrapped_yaw + WrapAngle(pose.yaw - last.pose.yaw);
+    // Oldest sample that still leaves at least `window` seconds to this one.
+    while (state.history.size() > 1u &&
+           pose.t - state.history[1].pose.t >= _config.window - 1.0e-9) {
+      state.history.pop_front();
+    }
+    const Entry &ref = state.history.front();
+    const double span = pose.t - ref.pose.t;
     KinematicsEstimate e;
     e.origin = KinematicsEstimate::Origin::FiniteDifference;
-    e.vx = dx / dt;
-    e.vy = dy / dt;
-    e.vz = dz / dt;
-    e.yaw_rate = WrapAngle(pose.yaw - state.last.yaw) / dt;
-    if (state.estimate.origin == KinematicsEstimate::Origin::FiniteDifference) {
-      e.ax = (e.vx - state.estimate.vx) / dt;
-      e.ay = (e.vy - state.estimate.vy) / dt;
-      e.az = (e.vz - state.estimate.vz) / dt;
+    e.vx = (pose.x - ref.pose.x) / span;
+    e.vy = (pose.y - ref.pose.y) / span;
+    e.vz = (pose.z - ref.pose.z) / span;
+    e.yaw_rate = (unwrapped - ref.unwrapped_yaw) / span;
+    if (ref.estimate.origin == KinematicsEstimate::Origin::FiniteDifference) {
+      e.ax = (e.vx - ref.estimate.vx) / span;
+      e.ay = (e.vy - ref.estimate.vy) / span;
+      e.az = (e.vz - ref.estimate.vz) / span;
       e.has_acceleration = true;
     }
-    state.last = pose;
-    state.estimate = e;
+    state.history.push_back(Entry{pose, unwrapped, e});
     return e;
   }
 
@@ -396,8 +409,8 @@ public:
   /// from the simulation), so a later switch to finite differences starts warm.
   void Observe(uint32_t actor_id, const PoseSample &pose, const KinematicsEstimate &estimate) {
     State &state = _states[actor_id];
-    state.last = pose;
-    state.estimate = estimate;
+    state.history.clear();
+    state.history.push_back(Entry{pose, pose.yaw, estimate});
   }
 
   template <typename IsAlive>
@@ -412,9 +425,13 @@ public:
   uint64_t resets = 0u;
 
 private:
-  struct State {
-    PoseSample last;
+  struct Entry {
+    PoseSample pose;
+    double unwrapped_yaw = 0.0;
     KinematicsEstimate estimate;
+  };
+  struct State {
+    std::deque<Entry> history;
   };
   Config _config;
   std::unordered_map<uint32_t, State> _states;

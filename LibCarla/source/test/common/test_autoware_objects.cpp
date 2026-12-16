@@ -202,6 +202,30 @@ TEST(autoware_objects_kinematics, teleport_and_gap_reset) {
   EXPECT_EQ(t.Size(), 0u);
 }
 
+TEST(autoware_objects_kinematics, window_smooths_a_late_pose) {
+  // 20 Hz frames, 1 m/s, but one pose applied a frame late (0 then 0.1 m).
+  KinematicsTracker::Config c;
+  c.window = 0.1;
+  KinematicsTracker t(c);
+  const double xs[] = {0.0, 0.05, 0.10, 0.10, 0.20, 0.25, 0.30};
+  std::vector<double> v;
+  for (int i = 0; i < 7; ++i) {
+    v.push_back(t.Update(1u, {0.05 * i, xs[i], 0.0, 0.0, 0.0}).vx);
+  }
+  EXPECT_NEAR(v[2], 1.0, 1e-9);   // spans 0.1 s
+  EXPECT_NEAR(v[3], 0.5, 1e-9);   // the late frame halves, not zeroes, it
+  EXPECT_NEAR(v[4], 1.0, 1e-9);   // and the next one is back to 1 m/s, not 2
+  EXPECT_NEAR(v[6], 1.0, 1e-9);
+  // Without a window the same sequence gives 0 and 2 m/s.
+  KinematicsTracker raw;
+  std::vector<double> r;
+  for (int i = 0; i < 7; ++i) {
+    r.push_back(raw.Update(1u, {0.05 * i, xs[i], 0.0, 0.0, 0.0}).vx);
+  }
+  EXPECT_NEAR(r[3], 0.0, 1e-9);
+  EXPECT_NEAR(r[4], 2.0, 1e-9);
+}
+
 TEST(autoware_objects_kinematics, map_to_body) {
   double bx, by;
   MapToBody(kPi / 2.0, 0.0, 3.0, bx, by);  // heading +y, moving +y
@@ -429,4 +453,19 @@ TEST(autoware_detection_model, decisions_follow_probability_and_noise) {
   DecideDetection(m, noise, r1, CAR, 10.0, 5.0, false);
   DecideDetection(m, noise, r2, CAR, 10.0, 5.0, true);
   EXPECT_EQ(r1.Next(), r2.Next());
+}
+
+TEST(autoware_detection_model, object_sample_seeds) {
+  const auto a = NameUuid("a");
+  const auto b = NameUuid("b");
+  EXPECT_EQ(ObjectSampleSeed(7u, a, 3u), ObjectSampleSeed(7u, a, 3u));
+  std::set<uint64_t> seeds;
+  for (uint64_t seed : {0u, 7u}) {
+    for (const auto &u : {a, b}) {
+      for (uint64_t i = 0u; i < 100u; ++i) {
+        seeds.insert(ObjectSampleSeed(seed, u, i));
+      }
+    }
+  }
+  EXPECT_EQ(seeds.size(), 400u);
 }
