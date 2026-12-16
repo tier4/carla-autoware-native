@@ -23,6 +23,13 @@ namespace RGLDynLoader
 
     // True when the optional rgl_node_points_udp_publish_set_time_offset (per-capture
     // packet time offset of the UDP extension) resolved. Older libraries lack it.
+    // tier4: true when the library exports rgl_entity_set_id (entity ids for object-level returns).
+    // Without it no entity carries an id and the object-level returns are unavailable.
+    bool IsEntityIdApiAvailable();
+
+    // tier4: true when the library exports rgl_graph_node_remove_child (detaching a counting branch).
+    bool HasRemoveChild();
+
     bool IsUdpTimeOffsetAvailable();
 
     // True when the optional rgl_node_points_udp_publish_get_sequence_range and

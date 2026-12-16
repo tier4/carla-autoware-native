@@ -45,7 +45,8 @@ class TestSensorTickTime(SyncSmokeTest):
       "sensor.other.obstacle",                        # event based sensor
       "sensor.other.v2x",                             # receive only
       "sensor.other.v2x_custom",                      # receive only
-      "sensor.other.vehicle_status"                   # needs parent vehicle
+      "sensor.other.vehicle_status",                  # needs parent vehicle
+      "sensor.other.autoware_objects"                 # ROS 2 only, sends nothing to listen()
     }
     spawned_sensors = []
     sensor_tick = 1.0
