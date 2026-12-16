@@ -26,6 +26,7 @@
 #include "publishers/AutowareGNSSPublisher.h"
 #include "publishers/AutowareVehicleStatusPublisher.h"
 #include "publishers/AutowareLocalizationPublisher.h"
+#include "publishers/AutowareObjectsPublisher.h"  // tier4
 #include "publishers/BasePublisher.h"
 #include "publishers/CarlaCameraPublisher.h"
 #include "publishers/CarlaClockPublisher.h"
@@ -1244,6 +1245,53 @@ void ROS2::ProcessAutowareLocalization(
   NoteFrameOutputSent(publisher->AnySent());
 }
 
+bool ROS2::ProcessAutowareObjects(
+    void *actor,
+    const AutowareObjectsTopics &topics,
+    msg::DetectedObjects *detected,
+    msg::TrackedObjects *ground_truth,
+    msg::ObjectLidarVisibilityArray *visibility) {
+  if (!_enabled) {
+    return false;
+  }
+  std::shared_ptr<AutowareObjectsPublisher> publisher;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto it = _autoware_objects_publishers.find(actor);
+    if (it != _autoware_objects_publishers.end()) {
+      publisher = it->second;
+    } else {
+      publisher = std::make_shared<AutowareObjectsPublisher>(topics);
+      _autoware_objects_publishers.insert({actor, publisher});
+    }
+  }
+  bool sent = false;
+  if (detected != nullptr) {
+    sent |= publisher->PublishDetected(std::move(*detected));
+  }
+  if (ground_truth != nullptr) {
+    sent |= publisher->PublishGroundTruth(std::move(*ground_truth));
+  }
+  if (visibility != nullptr) {
+    sent |= publisher->PublishVisibility(std::move(*visibility));
+  }
+  // The messages carry the stamps of the frames they sampled (already noted);
+  // this notes the current frame, whose /clock was sent anyway.
+  NoteFrameOutputSent(sent);
+  return sent;
+}
+
+void ROS2::GetFrameStamp(int32_t &seconds, uint32_t &nanoseconds) const {
+  const Stamp stamp = GetStamp();
+  seconds = stamp.seconds;
+  nanoseconds = stamp.nanoseconds;
+}
+
+void ROS2::UnregisterAutowareObjects(void *actor) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  _autoware_objects_publishers.erase(actor);
+}
+
 void ROS2::ProcessDataFromAutowareGNSS(
     uint64_t /*sensor_type*/,
     carla::streaming::detail::stream_id_type stream_id,
@@ -1289,6 +1337,7 @@ void ROS2::Shutdown() {
   _autoware_vehicles.clear();
   _autoware_status_publishers.clear();
   _autoware_localization_publishers.clear();
+  _autoware_objects_publishers.clear();
   _clock_publisher.reset();
   _stamp_clock.reset();
   _wall_stamps = false;
