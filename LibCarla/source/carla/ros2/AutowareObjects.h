@@ -45,6 +45,10 @@ enum Label : uint8_t {
   MOTORCYCLE = 5u,
   BICYCLE = 6u,
   PEDESTRIAN = 7u,
+  ANIMAL = 8u,
+  HAZARD = 9u,
+  OVER_DRIVABLE = 10u,
+  UNDER_DRIVABLE = 11u,
 };
 
 inline const char *LabelName(uint8_t label) {
@@ -56,6 +60,10 @@ inline const char *LabelName(uint8_t label) {
     case MOTORCYCLE: return "MOTORCYCLE";
     case BICYCLE: return "BICYCLE";
     case PEDESTRIAN: return "PEDESTRIAN";
+    case ANIMAL: return "ANIMAL";
+    case HAZARD: return "HAZARD";
+    case OVER_DRIVABLE: return "OVER_DRIVABLE";
+    case UNDER_DRIVABLE: return "UNDER_DRIVABLE";
     default: return "UNKNOWN";
   }
 }
@@ -80,7 +88,8 @@ inline bool LabelFromName(const std::string &name, uint8_t &label) {
   static const std::map<std::string, uint8_t> kNames = {
       {"unknown", UNKNOWN}, {"car", CAR}, {"truck", TRUCK}, {"bus", BUS},
       {"trailer", TRAILER}, {"motorcycle", MOTORCYCLE}, {"motorbike", MOTORCYCLE},
-      {"bicycle", BICYCLE}, {"pedestrian", PEDESTRIAN}};
+      {"bicycle", BICYCLE}, {"pedestrian", PEDESTRIAN}, {"animal", ANIMAL},
+      {"hazard", HAZARD}, {"over_drivable", OVER_DRIVABLE}, {"under_drivable", UNDER_DRIVABLE}};
   const auto it = kNames.find(ToLower(Trim(name)));
   if (it == kNames.end()) {
     return false;

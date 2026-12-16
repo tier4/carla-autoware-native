@@ -87,6 +87,7 @@ struct FFrameSample
   double SimTime = 0.0;
   int32 StampSec = 0;
   uint32 StampNsec = 0u;
+  carla::ros2::AutowareMapPose Ego;  // the sensor (base_link) in the map frame
   std::vector<FObjectSample> Objects;
 };
 
@@ -116,6 +117,9 @@ struct FAutowareObjectsSensorState
   bool bModelError = false;
   bool bUnknownAssumeVisible = true;
   ao::DetectionNoise Noise;
+  double PointsScale = 1.0;
+  bool bPersistence = true;
+  ao::DetectionPersistence Persistence;
   double DetectionDelay = 0.0;
   double GroundTruthDelay = 0.0;
   carla::ros2::AutowareLocalizationConfig MapConfig;
@@ -236,6 +240,7 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   const FString ModelKind = Str(TEXT("detection_model"), TEXT("passthrough")).ToLower();
   S.Model = ao::DetectionModel{};
   S.Model.min_points = Double(TEXT("detection_min_points"), 1.0);
+  S.PointsScale = FMath::Max(0.0, Double(TEXT("detection_points_scale"), 1.0));
   if (ModelKind == TEXT("lut") || ModelKind == TEXT("logistic"))
   {
     const FString Path = Str(TEXT("detection_model_file"), TEXT(""));
@@ -272,6 +277,7 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
     S.bModelError = true;
     UE_LOG(LogCarla, Error, TEXT("autoware_objects: detection_model '%s' is not passthrough|lut|logistic; detected objects are not published"), *ModelKind);
   }
+  S.bPersistence = Str(TEXT("detection_persistence"), TEXT("model")).ToLower() != TEXT("none");
   S.bUnknownAssumeVisible = Str(TEXT("detection_unknown_visibility"), TEXT("assume_visible")).ToLower() != TEXT("drop");
   S.Noise.position_stddev = FMath::Max(0.0, Double(TEXT("detection_position_stddev"), 0.0));
   S.Noise.missing_probability = FMath::Clamp(Double(TEXT("detection_missing_probability"), 0.0), 0.0, 1.0);
@@ -525,6 +531,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   const carla::ros2::AutowareMapPose EgoMap = carla::ros2::CarlaToAutowareMap(
       S.MapConfig, EgoLoc.X * kCmToM, EgoLoc.Y * kCmToM, EgoLoc.Z * kCmToM, SelfWorld.Rotator().Yaw);
 
+  Sample.Ego = EgoMap;
   TSet<uint32> Alive;
   for (const auto &It : Episode.GetActorRegistry())
   {
@@ -806,7 +813,9 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       {
         case ao::VisibilityStatus::Visible:
         case ao::VisibilityStatus::NoReturns:
-          Points = Vis.estimated_full_points;
+          // Returns the detector would see: the simulated lidars' returns times the
+          // share the real sensing pipeline keeps (driver downsampling, filters).
+          Points = Vis.estimated_full_points * S.PointsScale;
           break;
         case ao::VisibilityStatus::NotEvaluated:
           break;  // clairvoyant
@@ -816,8 +825,22 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       }
       const std::array<uint8_t, 16> Uuid = S.Identity.Get(Episode.GetId(), O.ActorId, O.RoleName);
       ao::Rng Rng(ao::ObjectSampleSeed(S.NoiseSeed, Uuid, S.SampleIndex));
-      const ao::DetectionDecision Decision = ao::DecideDetection(
-          S.Model, S.Noise, Rng, O.Label, Points, O.DistanceXY, bEvaluable);
+      ao::DetectionDecision Decision = ao::DecideDetection(
+          S.Model, S.Noise, Rng, O.Label, Points, O.DistanceXY, bEvaluable,
+          S.bPersistence ? &S.Persistence : nullptr, O.ActorId, Snapshot->SimTime);
+      // Outside the detector's output range (base_link frame): never detected.
+      {
+        const double Dx = O.X - Snapshot->Ego.x;
+        const double Dy = O.Y - Snapshot->Ego.y;
+        double Bx = 0.0, By = 0.0;
+        ao::MapToBody(Snapshot->Ego.yaw, Dx, Dy, Bx, By);
+        if (!S.Model.InOutputRange(Bx, By, O.Z - Snapshot->Ego.z))
+        {
+          Decision.detected = false;
+          Decision.probability = 0.0;
+          S.Persistence.Record(O.ActorId, Snapshot->SimTime, false);
+        }
+      }
       const bool bDetected = Decision.detected && !S.bModelError;
       if (bDetected)
       {
@@ -916,6 +939,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
 
   // ---- housekeeping ----
   S.Tracker.Prune([&Alive](uint32 Id) { return Alive.Contains(Id); });
+  S.Persistence.Prune([&Alive](uint32 Id) { return Alive.Contains(Id); });
   for (auto It = S.LabelCache.CreateIterator(); It; ++It)
   {
     if (!Alive.Contains(It.Key()))

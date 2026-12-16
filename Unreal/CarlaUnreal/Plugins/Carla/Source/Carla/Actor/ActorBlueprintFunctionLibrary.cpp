@@ -2126,7 +2126,9 @@ FActorDefinition UActorBlueprintFunctionLibrary::MakeAutowareObjectsDefinition()
   Add(TEXT("detection_model"), T::String, TEXT("passthrough"));
   Add(TEXT("detection_model_file"), T::String, TEXT(""));
   Add(TEXT("detection_min_points"), T::Float, TEXT("1.0"));
+  Add(TEXT("detection_points_scale"), T::Float, TEXT("1.0"));
   Add(TEXT("detection_unknown_visibility"), T::String, TEXT("assume_visible"));
+  Add(TEXT("detection_persistence"), T::String, TEXT("model"));
   Add(TEXT("detection_position_stddev"), T::Float, TEXT("0.0"));
   Add(TEXT("detection_missing_probability"), T::Float, TEXT("0.0"));
   Add(TEXT("detection_publishing_delay"), T::Float, TEXT("0.0"));

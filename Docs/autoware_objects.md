@@ -60,6 +60,8 @@ The sensor publishes as soon as the server runs with `--ros2`. It does not depen
 | `detection_model` | `passthrough` | `passthrough`, `lut` or `logistic` (see [Simulated detection](#simulated-detection)). |
 | `detection_model_file` | `""` | JSON tables for `lut` / `logistic` (schema `carla_autoware_detection_model/v1`). |
 | `detection_min_points` | `1.0` | `passthrough`: the full-resolution points an object needs to be detected. |
+| `detection_points_scale` | `1.0` | Multiplies the counted (or estimated) returns before the model sees them. A model fitted on a real vehicle's point clouds counts the returns its sensing pipeline keeps; when the simulated lidars emit every return (no driver downsampling or filtering), set this to the kept share. A single factor is an approximation where that share depends on direction or channel. |
+| `detection_persistence` | `model` | `model`: detections persist in time with the model file's per-class correlation time (`persistence.tau_s`); `none`: an independent draw per sample. |
 | `detection_unknown_visibility` | `assume_visible` | Objects whose visibility is unknown (missing from the RGL scene, no capture): `assume_visible` or `drop`. |
 | `detection_position_stddev` | `0.0` | Gaussian noise [m] on the detected x and y (map frame), as scenario_simulator_v2's `detectedObjectPositionStandardDeviation`. |
 | `detection_missing_probability` | `0.0` | Probability that a detected object is dropped in a sample (`detectedObjectMissingProbability`). |
@@ -122,6 +124,13 @@ filtered by the Autoware LiDAR driver (crop box, min/max range).
 - `lut`: per-class tables of P(detected | distance, points) from real-world evaluations
   (`detection_model_file`, `interpolation` `nearest` or `bilinear`, `class_fallbacks`).
 - `logistic`: per-class `sigmoid(b0 + b1 log1p(points) + b2 distance + b3 log1p(points) distance)`.
+
+A real detector's misses are not independent from one sample to the next: an object it missed is
+likely missed again shortly after. With `persistence.tau_s` in the model file, each object's detection
+follows a two-state Markov chain whose stationary probability is the model's p:
+`P(detected | state dt ago) = p + (state - p) exp(-dt / tau)`. Objects whose centre, in the ego's
+`base_link` frame, lies outside `output_range_base_link_m` (`[x_min, y_min, z_min, x_max, y_max, z_max]`)
+are never detected.
 
 Then, as scenario_simulator_v2's noise model v1, each detected object is dropped with
 `detection_missing_probability` and its x and y get Gaussian noise of `detection_position_stddev`.

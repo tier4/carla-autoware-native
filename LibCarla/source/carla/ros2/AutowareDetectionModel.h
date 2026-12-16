@@ -23,6 +23,8 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace carla {
@@ -225,9 +227,39 @@ public:
   bool bilinear = false;
   std::map<uint8_t, DetectionLut> lut;
   std::map<uint8_t, DetectionLogistic> logistic;
-  /// Class -> class whose table it uses when it has none.
+  /// Class -> class whose table it uses instead of its own (too little data
+  /// for its own table, which the file may still carry for reference).
   std::map<uint8_t, uint8_t> fallbacks;
   std::string description;
+  /// Correlation time [s] of each class's detections ("persistence.tau_s"):
+  /// see DetectionPersistence. Missing or 0: independent draws per sample.
+  std::map<uint8_t, double> persistence_tau;
+  /// The detector outputs no box whose centre, in the ego's base_link frame,
+  /// lies outside [x_min, y_min, z_min, x_max, y_max, z_max]
+  /// ("output_range_base_link_m"); empty: no limit.
+  std::vector<double> output_range_base_link;
+
+  /// Correlation time of a class: its own entry (the file lists only classes
+  /// with enough data), else its fallback's; 0 if neither.
+  double PersistenceTau(uint8_t label) const {
+    auto it = persistence_tau.find(label);
+    if (it == persistence_tau.end()) {
+      auto fb = fallbacks.find(label);
+      if (fb != fallbacks.end()) {
+        it = persistence_tau.find(fb->second);
+      }
+    }
+    return it == persistence_tau.end() ? 0.0 : it->second;
+  }
+
+  /// Whether an object centre (base_link frame, m) is inside the output range.
+  bool InOutputRange(double x, double y, double z) const {
+    if (output_range_base_link.size() != 6u) {
+      return true;
+    }
+    const auto &r = output_range_base_link;
+    return x >= r[0] && y >= r[1] && z >= r[2] && x <= r[3] && y <= r[4] && z <= r[5];
+  }
 
   /// P(detected | class, full-resolution points, distance). `points` NaN
   /// means no point count (clairvoyant): Passthrough detects, the tables use
@@ -290,18 +322,15 @@ public:
 private:
   template <typename T>
   const T *Find(const std::map<uint8_t, T> &tables, uint8_t label) const {
-    auto it = tables.find(label);
-    if (it != tables.end()) {
-      return &it->second;
-    }
     auto fb = fallbacks.find(label);
     if (fb != fallbacks.end()) {
-      it = tables.find(fb->second);
+      auto it = tables.find(fb->second);
       if (it != tables.end()) {
         return &it->second;
       }
     }
-    return nullptr;
+    auto it = tables.find(label);
+    return it != tables.end() ? &it->second : nullptr;
   }
 };
 
@@ -385,6 +414,23 @@ inline bool ParseDetectionModelJson(const std::string &json, DetectionModelKind 
         model.fallbacks[from] = to;
       }
     }
+    if (const JsonValue *persistence = root.Find("persistence")) {
+      for (const auto &entry : persistence->At("tau_s").object) {
+        uint8_t label = 0u;
+        if (!LabelFromName(entry.first, label) || entry.second.AsNumber() < 0.0) {
+          error = "bad persistence.tau_s entry '" + entry.first + "'";
+          return false;
+        }
+        model.persistence_tau[label] = entry.second.AsNumber();
+      }
+    }
+    if (const JsonValue *range = root.Find("output_range_base_link_m")) {
+      model.output_range_base_link = detail::ReadVector(*range);
+      if (model.output_range_base_link.size() != 6u) {
+        error = "output_range_base_link_m needs 6 values (x_min, y_min, z_min, x_max, y_max, z_max)";
+        return false;
+      }
+    }
     if (kind == DetectionModelKind::Lut) {
       for (const auto &entry : root.At("classes").object) {
         uint8_t label = 0u;
@@ -457,6 +503,44 @@ struct DetectionNoise {
   double missing_probability = 0.0;  // per object and sample
 };
 
+/// Detections that persist in time, as a real detector's do: per object, a
+/// two-state continuous-time Markov chain whose stationary probability is the
+/// model's p and whose correlation time is tau:
+///   P(detected now | state dt ago) = p + (state - p) * exp(-dt / tau).
+/// tau = 0 (or the first sample of an object) is an independent draw with p.
+/// Fitted on real data at 1 s spacing; using it at the simulator's sample
+/// period assumes the chain is Markov at that scale.
+class DetectionPersistence {
+public:
+  /// Probability that the object is detected in this sample, given its state
+  /// in its previous sample (if any) and the model's p.
+  double Probability(uint32_t actor_id, double t, double p, double tau) const {
+    auto it = _state.find(actor_id);
+    if (tau <= 0.0 || it == _state.end()) {
+      return p;
+    }
+    const double dt = t - it->second.second;
+    if (!(dt > 0.0) || dt > 20.0 * tau) {
+      return p;
+    }
+    const double a = std::exp(-dt / tau);
+    const double prev = it->second.first ? 1.0 : 0.0;
+    return std::min(1.0, std::max(0.0, p + (prev - p) * a));
+  }
+
+  void Record(uint32_t actor_id, double t, bool detected) { _state[actor_id] = {detected, t}; }
+
+  template <typename IsAlive>
+  void Prune(IsAlive &&is_alive) {
+    for (auto it = _state.begin(); it != _state.end();) {
+      it = is_alive(it->first) ? std::next(it) : _state.erase(it);
+    }
+  }
+
+private:
+  std::unordered_map<uint32_t, std::pair<bool, double>> _state;
+};
+
 struct DetectionDecision {
   double probability = 1.0;  // from the model
   bool detected = false;     // after the model draw and the random miss
@@ -467,9 +551,13 @@ struct DetectionDecision {
 /// Decides one object. The draws are made in a fixed order and always made,
 /// whatever the parameters, so changing one parameter does not shift the
 /// random sequence of the others: model draw, miss draw, two normals.
+/// `persistence` (optional) carries each object's previous state: the model
+/// draw then follows DetectionPersistence with the class's tau, and the
+/// object's new state (before the random miss) is recorded at time `t`.
 inline DetectionDecision DecideDetection(
     const DetectionModel &model, const DetectionNoise &noise, Rng &rng,
-    uint8_t label, double points, double distance_m, bool evaluable) {
+    uint8_t label, double points, double distance_m, bool evaluable,
+    DetectionPersistence *persistence = nullptr, uint32_t actor_id = 0u, double t = 0.0) {
   DetectionDecision d;
   const double u_model = rng.Uniform();
   const double u_miss = rng.Uniform();
@@ -480,7 +568,15 @@ inline DetectionDecision DecideDetection(
     return d;
   }
   d.probability = model.Probability(label, points, distance_m);
-  d.detected = u_model < d.probability && !(u_miss < noise.missing_probability);
+  double p = d.probability;
+  if (persistence != nullptr) {
+    p = persistence->Probability(actor_id, t, d.probability, model.PersistenceTau(label));
+  }
+  const bool model_detected = u_model < p;
+  if (persistence != nullptr) {
+    persistence->Record(actor_id, t, model_detected);
+  }
+  d.detected = model_detected && !(u_miss < noise.missing_probability);
   if (noise.position_stddev > 0.0) {
     d.dx = nx * noise.position_stddev;
     d.dy = ny * noise.position_stddev;

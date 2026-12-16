@@ -469,3 +469,70 @@ TEST(autoware_detection_model, object_sample_seeds) {
   }
   EXPECT_EQ(seeds.size(), 400u);
 }
+
+TEST(autoware_detection_model, persistence_keeps_p_and_correlates) {
+  // Constant p = 0.6, tau = 1 s, samples every 0.1 s.
+  DetectionModel m;
+  m.kind = DetectionModelKind::Logistic;
+  DetectionLogistic lg;
+  lg.intercept = std::log(0.6 / 0.4);
+  m.logistic[CAR] = lg;
+  m.persistence_tau[CAR] = 1.0;
+  DetectionPersistence persistence;
+  DetectionNoise noise;
+  int n = 0, det = 0, after_det = 0, det_after_det = 0, after_miss = 0, det_after_miss = 0;
+  bool prev = false;
+  for (int i = 0; i < 200000; ++i) {
+    Rng rng(ObjectSampleSeed(3u, NameUuid("x"), static_cast<uint64_t>(i)));
+    const auto d = DecideDetection(m, noise, rng, CAR, 10.0, 5.0, true, &persistence, 1u, 0.1 * i);
+    if (i > 0) {
+      (prev ? after_det : after_miss) += 1;
+      (prev ? det_after_det : det_after_miss) += d.detected ? 1 : 0;
+    }
+    prev = d.detected;
+    n += 1;
+    det += d.detected ? 1 : 0;
+  }
+  const double a = std::exp(-0.1);
+  EXPECT_NEAR(static_cast<double>(det) / n, 0.6, 0.01);                                  // stationary p
+  EXPECT_NEAR(static_cast<double>(det_after_det) / after_det, 0.6 + 0.4 * a, 0.01);    // persistence
+  EXPECT_NEAR(static_cast<double>(det_after_miss) / after_miss, 0.6 * (1.0 - a), 0.01);
+}
+
+TEST(autoware_detection_model, persistence_off_without_tau_and_for_new_objects) {
+  DetectionPersistence persistence;
+  EXPECT_DOUBLE_EQ(persistence.Probability(1u, 1.0, 0.3, 1.0), 0.3);  // never seen
+  persistence.Record(1u, 1.0, true);
+  EXPECT_DOUBLE_EQ(persistence.Probability(1u, 1.1, 0.3, 0.0), 0.3);  // tau 0
+  EXPECT_NEAR(persistence.Probability(1u, 1.1, 0.3, 1.0), 0.3 + 0.7 * std::exp(-0.1), 1e-12);
+  EXPECT_DOUBLE_EQ(persistence.Probability(1u, 100.0, 0.3, 1.0), 0.3);  // long gap
+  persistence.Prune([](uint32_t) { return false; });
+  EXPECT_DOUBLE_EQ(persistence.Probability(1u, 1.1, 0.3, 1.0), 0.3);
+}
+
+TEST(autoware_detection_model, persistence_range_and_more_classes_from_json) {
+  std::string json = kModelJson;
+  json.replace(json.find("\"class_fallbacks\""), 0,
+      "\"persistence\": {\"tau_s\": {\"CAR\": 0.75, \"HAZARD\": 1.2}},\n"
+      "\"output_range_base_link_m\": [-132.88, -132.88, -5.0, 132.88, 132.88, 12.0],\n");
+  json.replace(json.find("\"PEDESTRIAN\": {"), 0,
+      "\"ANIMAL\": {\"distance_edges_m\": [0, 100], \"points_edges\": [0, 5], \"probability\": [[0.0]]},\n");
+  json.replace(json.find("{\"TRAILER\": \"CAR\"}"), std::string("{\"TRAILER\": \"CAR\"}").size(),
+      "{\"TRAILER\": \"CAR\", \"ANIMAL\": \"PEDESTRIAN\"}");
+  DetectionModel m;
+  std::string error;
+  ASSERT_TRUE(ParseDetectionModelJson(json, DetectionModelKind::Lut, m, error)) << error;
+  EXPECT_DOUBLE_EQ(m.PersistenceTau(CAR), 0.75);
+  EXPECT_DOUBLE_EQ(m.PersistenceTau(TRAILER), 0.75);  // through its fallback to CAR
+  EXPECT_DOUBLE_EQ(m.PersistenceTau(HAZARD), 1.2);
+  EXPECT_DOUBLE_EQ(m.PersistenceTau(BUS), 0.0);
+  EXPECT_TRUE(m.InOutputRange(100.0, -100.0, 0.0));
+  EXPECT_FALSE(m.InOutputRange(133.0, 0.0, 0.0));
+  EXPECT_FALSE(m.InOutputRange(0.0, 0.0, 12.5));
+  EXPECT_EQ(m.lut.count(ANIMAL), 1u);
+  // A class with a fallback uses the fallback's table even when it has its own.
+  EXPECT_DOUBLE_EQ(m.Probability(ANIMAL, 3.0, 10.0), 0.1);
+  uint8_t label = 0u;
+  EXPECT_TRUE(LabelFromName("hazard", label));
+  EXPECT_EQ(label, HAZARD);
+}
