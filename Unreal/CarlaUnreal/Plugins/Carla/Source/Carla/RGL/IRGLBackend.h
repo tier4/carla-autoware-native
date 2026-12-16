@@ -15,10 +15,8 @@ using FRGLSessionHandle = void*;
 struct FRGLSessionConfig
 {
     FLidarDescription LidarDesc;
-    // tier4: actor name and role_name attribute (may be empty) of the sensor, written to the logs and to the object
-    // hits debug dump so that a client can tell its lidars apart (several lidars may share one mount).
+    // Sensor actor name for log messages.
     FString SensorName;
-    FString SensorRole;
     FString Ros2Topic;
     FString Ros2FrameId;
     FString Ros2Reliability;

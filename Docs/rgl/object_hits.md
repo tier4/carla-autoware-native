@@ -105,8 +105,7 @@ elevation:
 * `azimuth`: every K-th step.
 * `channel`: every K-th ring by elevation. The realized ratio differs from 1/K (13 of 128 rings at K = 10).
 
-The realized ratio is `RaysCast / RaysFullPattern`, printed once per lidar
-(`rgl_visibility_pattern ... rays_cast= rays_full= realized_ratio=`). Estimate a full-resolution count as
+The realized ratio is `RaysCast / RaysFullPattern`. Estimate a full-resolution count as
 `hits * RaysFullPattern / RaysCast`.
 
 ## Scene coverage and limits
@@ -125,13 +124,6 @@ The realized ratio is `RaysCast / RaysFullPattern`, printed once per lidar
   incomplete, is not (fully) in the scene. Its zero count means "not simulated", not "occluded".
 * `GetSceneDiagnostics`: skeletal budget, candidates and registered entities of the last sync, and the simulation
   time of the last full sync.
-
-## Debug output
-
-| CVar (Shipping switch) | Effect |
-|---|---|
-| `rgl.Debug.ObjectHitsDumpDir` (`-rgl-debug-object-hits-dump=`) | `<dir>/object_hits_<pid>.jsonl`, one JSON line per counted capture: `sensor`, `source`, `role` (role_name), `session`, `pose` (sensor location, CARLA m), `frame`, `scene_time`, `rays_cast`, `rays_full`, `total`, `unattributed`, `emitted` (points of the sensor's own cloud, -1 for visibility-only), `hits` (CARLA actor id -> returns) |
-| `rgl.Debug.ObjectHitsCountAll` (`-rgl-debug-object-hits-count-all=`) | every full-resolution session counts, as if `SetObjectHitCounting(true)` had been called |
 
 ## Validation
 

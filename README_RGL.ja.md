@@ -624,5 +624,3 @@ RGL の LiDAR は、ground truth のセンサーのために、自分の点を C
 | `rgl_visibility_ray_ratio` | `0.1` | 追跡するレイの割合 (属性)。 |
 | `rgl_visibility_sampling` | `lattice` | `lattice`・`azimuth`・`channel` (属性)。 |
 | `rgl.SkeletalMesh.MaxEntitiesWhenCounting` | 256 | LiDAR が数えている間の skeletal の上限。 |
-| `rgl.Debug.ObjectHitsDumpDir` | 空 | 数えたキャプチャごとに JSON を 1 行。 |
-| `rgl.Debug.ObjectHitsCountAll` | 0 | 1 = すべての RGL LiDAR が数える。 |

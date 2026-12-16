@@ -648,5 +648,3 @@ output and only counts. Details, semantics and validation: [Docs/rgl/object_hits
 | `rgl_visibility_ray_ratio` | `0.1` | Share of the rays it traces (attribute). |
 | `rgl_visibility_sampling` | `lattice` | `lattice`, `azimuth` or `channel` (attribute). |
 | `rgl.SkeletalMesh.MaxEntitiesWhenCounting` | 256 | Cap of the skeletal budget while a lidar counts. |
-| `rgl.Debug.ObjectHitsDumpDir` | empty | One JSON line per counted capture. |
-| `rgl.Debug.ObjectHitsCountAll` | 0 | 1 = every RGL lidar counts. |

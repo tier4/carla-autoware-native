@@ -214,7 +214,6 @@ void ARGLLidar::CreateRGLGraph()
     FRGLSessionConfig Config;
     Config.LidarDesc = Description;
     Config.SensorName = GetName();
-    if (auto RoleAttr = GetAttribute(TEXT("role_name")); RoleAttr.has_value()) Config.SensorRole = RoleAttr->Value;
 
     auto TopicAttr = GetAttribute(TEXT("rgl_lidar_topic_name"));
     if (TopicAttr.has_value()) Config.Ros2Topic = TopicAttr->Value;

@@ -142,14 +142,7 @@ struct FAutowareObjectsSensorState
   TWeakObjectPtr<ACarlaWheeledVehicle> Ego;
   double NextEgoSearch = -1.0;
 
-  // ---- diagnostics (since the last log line) ----
   double NextDiagnostics = 0.0;
-  uint64 Samples = 0u;
-  uint64 ObjectsInRange = 0u;
-  uint64 NotInScene = 0u;
-  uint64 NoCapture = 0u;
-  uint64 DroppedCaptures = 0u;
-  uint64 SceneSyncRequests = 0u;
 };
 
 // ===========================================================================
@@ -296,12 +289,6 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   S.MapConfig.map_to_carla_scale = Double(TEXT("map_to_carla_scale"), 1.0);
   S.MapConfig.map_to_carla_xy_yaw = Double(TEXT("map_to_carla_xy_yaw_rad"), 0.0);
   S.MapConfig.map_to_carla_yaw = Double(TEXT("map_to_carla_yaw_rad"), 0.0);
-}
-
-void AAutowareObjectsSensor::BeginPlay()
-{
-  Super::BeginPlay();
-  UE_LOG(LogCarla, Log, TEXT("autoware_objects: spawned"));
 }
 
 void AAutowareObjectsSensor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -469,10 +456,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   {
     S.Ego = FindEgo();
     S.NextEgoSearch = Now + 1.0;
-    if (S.Ego.IsValid())
-    {
-      UE_LOG(LogCarla, Log, TEXT("autoware_objects: attached to %s"), *S.Ego->GetName());
-    }
   }
   ACarlaWheeledVehicle *Ego = S.Ego.Get();
   if (Ego == nullptr)
@@ -504,7 +487,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       {
         Backend->SetObjectHitCounting(Lidar->GetRGLSessionHandle(), true);
         Known->bCountingEnabledHere = true;
-        UE_LOG(LogCarla, Log, TEXT("autoware_objects: counting object returns of %s"), *Lidar->GetName());
       }
     }
   }
@@ -663,11 +645,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       {
         C.hits.emplace(KV.Key, KV.Value);
       }
-      auto Old = S.Pending.find(Lidar);
-      if (Old != S.Pending.end())
-      {
-        ++S.DroppedCaptures;  // a lidar faster than the sample period: keep its newest capture
-      }
+      // Keep the newest capture when a lidar is faster than the sample period.
       S.Pending[Lidar] = std::move(C);
     }
     for (auto It = S.Pending.begin(); It != S.Pending.end();)
@@ -717,7 +695,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     }
     else if (bAll && CandidateTime < 0.0)
     {
-      S.DroppedCaptures += S.Pending.size();  // older than the snapshot ring
       S.Pending.clear();
     }
   }
@@ -738,13 +715,11 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     }
     if (Snapshot == nullptr)
     {
-      ++S.DroppedCaptures;
       continue;
     }
     ++S.SampleIndex;
     S.LastSampleTime = Snapshot->SimTime;
     S.NextSampleTime = Snapshot->SimTime + S.SamplePeriod;
-    ++S.Samples;
 
     // Coverage of the RGL scene, to tell missing objects from occluded ones.
     TMap<uint32, FRGLActorCoverage> Coverage;
@@ -786,7 +761,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     bool bRequestSync = false;
     for (const FObjectSample &O : Snapshot->Objects)
     {
-      ++S.ObjectsInRange;
       bool bInScene = true;
       if (bEvaluate)
       {
@@ -797,13 +771,8 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
           O.ActorId, bInScene, CapturePtrs, static_cast<uint16_t>(bEvaluate ? LidarCount : 0));
       if (Vis.status == ao::VisibilityStatus::NotInScene)
       {
-        ++S.NotInScene;
         Visibility.scene_incomplete = true;
         bRequestSync = true;
-      }
-      else if (Vis.status == ao::VisibilityStatus::NoCapture)
-      {
-        ++S.NoCapture;
       }
 
       // Simulated detection (independent of the ground truth filter).
@@ -823,7 +792,13 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
           bEvaluable = S.bUnknownAssumeVisible;  // visibility unknown
           break;
       }
+      const auto PreviousDuplicates = S.Identity.duplicates;
       const std::array<uint8_t, 16> Uuid = S.Identity.Get(Episode.GetId(), O.ActorId, O.RoleName);
+      if (S.Identity.duplicates != PreviousDuplicates)
+      {
+        UE_LOG(LogCarla, Warning, TEXT("autoware_objects: duplicate role name for actor %u, uuid_role_duplicates=%llu"),
+            O.ActorId, static_cast<unsigned long long>(S.Identity.duplicates));
+      }
       ao::Rng Rng(ao::ObjectSampleSeed(S.NoiseSeed, Uuid, S.SampleIndex));
       ao::DetectionDecision Decision = ao::DecideDetection(
           S.Model, S.Noise, Rng, O.Label, Points, O.DistanceXY, bEvaluable,
@@ -908,7 +883,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     if (bRequestSync && S.bRequestSceneSync && Backend != nullptr)
     {
       Backend->RequestSceneSync(World);
-      ++S.SceneSyncRequests;
     }
     if (!S.Topics.detected_objects.empty() && !S.bModelError)
     {
@@ -952,12 +926,6 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     S.NextDiagnostics = Now + 5.0;
     FRGLSceneDiagnostics Diag;
     const bool bDiag = Backend != nullptr && Backend->GetSceneDiagnostics(World, Diag) && Diag.bValid;
-    UE_LOG(LogCarla, Log,
-        TEXT("autoware_objects: samples=%llu objects=%llu not_in_rgl_scene=%llu no_capture=%llu dropped_captures=%llu "
-             "lidars=%d scene_sync_requests=%llu skeletal=%d/%d (budget %d) uuid_role_duplicates=%llu velocity_resets=%llu"),
-        S.Samples, S.ObjectsInRange, S.NotInScene, S.NoCapture, S.DroppedCaptures, LidarCount, S.SceneSyncRequests,
-        bDiag ? Diag.SkeletalRegistered : -1, bDiag ? Diag.SkeletalCandidates : -1, bDiag ? Diag.SkeletalBudget : -1,
-        S.Identity.duplicates, S.Tracker.resets);
     if (bDiag && Diag.SkeletalCandidates > Diag.SkeletalBudget)
     {
       UE_LOG(LogCarla, Warning,
@@ -965,6 +933,5 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
                "the farthest are missing from the LiDAR scene and reported as not_in_scene"),
           Diag.SkeletalCandidates, Diag.SkeletalBudget);
     }
-    S.Samples = S.ObjectsInRange = S.NotInScene = S.NoCapture = S.DroppedCaptures = S.SceneSyncRequests = 0u;
   }
 }

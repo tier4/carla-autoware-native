@@ -11,8 +11,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -67,44 +65,5 @@ namespace RGLObjectHits
                 Out.ByActor[W++] = Out.ByActor[R];
         }
         Out.ByActor.resize(W);
-    }
-
-    /// A JSON string literal (quotes included) of S: quotes, backslashes and control characters escaped.
-    inline std::string JsonString(const char* S)
-    {
-        std::string Out("\"");
-        for (const char* P = S ? S : ""; *P; ++P)
-        {
-            if (*P == '"' || *P == '\\') { Out.push_back('\\'); Out.push_back(*P); }
-            else if (static_cast<unsigned char>(*P) < 0x20) Out.push_back(' ');
-            else Out.push_back(*P);
-        }
-        Out.push_back('"');
-        return Out;
-    }
-
-    /// One JSON line of the debug dump (rgl.Debug.ObjectHitsDumpDir), without the newline. Extra: further members,
-    /// already formatted (e.g. "\"role\":\"x\","), inserted after "source"; may be empty.
-    inline std::string JsonLine(const char* Sensor, const char* Source, std::uint64_t Frame, double SceneTime,
-                                std::int32_t RaysCast, std::int32_t RaysFull, const Counts& C, std::int64_t Emitted,
-                                const std::string& Extra = std::string())
-    {
-        char Head[512];
-        std::snprintf(Head, sizeof(Head),
-            ",\"frame\":%llu,\"scene_time\":%.6f,\"rays_cast\":%d,"
-            "\"rays_full\":%d,\"total\":%u,\"unattributed\":%u,\"emitted\":%lld,\"hits\":{",
-            static_cast<unsigned long long>(Frame), SceneTime, RaysCast, RaysFull,
-            C.Total, C.Unattributed, static_cast<long long>(Emitted));
-        std::string Line = "{\"sensor\":" + JsonString(Sensor) + ",\"source\":" + JsonString(Source);
-        if (!Extra.empty()) Line += "," + Extra;
-        Line += Head;
-        char Item[48];
-        for (std::size_t I = 0; I < C.ByActor.size(); ++I)
-        {
-            std::snprintf(Item, sizeof(Item), "%s\"%u\":%u", I ? "," : "", C.ByActor[I].first, C.ByActor[I].second);
-            Line += Item;
-        }
-        Line += "}}";
-        return Line;
     }
 }

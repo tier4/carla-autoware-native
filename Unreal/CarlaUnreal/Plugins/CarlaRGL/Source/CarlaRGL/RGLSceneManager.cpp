@@ -210,15 +210,6 @@ static TAutoConsoleVariable<FString> CVarRGLDebugHitDumpDir(TEXT("rgl.Debug.HitD
 static TAutoConsoleVariable<int32> CVarRGLDebugHitDumpEvery(TEXT("rgl.Debug.HitDumpEvery"), 10,
     TEXT("Debug: with rgl.Debug.HitDumpDir set, dump each sensor's first scan and then every N-th one."), ECVF_Default);
 
-// ---- tier4: object-level returns (debug and test switches) ----
-static TAutoConsoleVariable<FString> CVarRGLDebugObjectHitsDumpDir(TEXT("rgl.Debug.ObjectHitsDumpDir"), TEXT(""),
-    TEXT("Debug: directory that receives object_hits_<pid>.jsonl, one JSON line per counted capture of an RGL lidar "
-         "(sensor, source, frame, scene_time, rays_cast, rays_full, total, unattributed, emitted, hits by CARLA actor "
-         "id). Empty = off."), ECVF_Default);
-static TAutoConsoleVariable<int32> CVarRGLDebugObjectHitsCountAll(TEXT("rgl.Debug.ObjectHitsCountAll"), 0,
-    TEXT("Debug: 1 = every RGL lidar session counts its object hits, as if IRGLBackend::SetObjectHitCounting(true) had "
-         "been called for it (0 again turns off the counting it turned on)."), ECVF_Default);
-
 // Scene telemetry: one grep-friendly key=value line. RGLLog::Info is compiled out in Shipping (RGLLog.h),
 // and the packaged Shipping server is what the E2E runs, so Shipping prints the same line to stderr
 // (precedent: the skeletal breadcrumbs below).
@@ -404,15 +395,6 @@ void FRGLSceneManager::ApplySceneSwitches(const TCHAR* CommandLine, EConsoleVari
     if (FParse::Value(CommandLine, TEXT("-rgl-debug-hit-dump-every="), I))
     {
         CVarRGLDebugHitDumpEvery->Set(I, SetBy);
-    }
-    // tier4: object-level returns
-    if (FParse::Value(CommandLine, TEXT("-rgl-debug-object-hits-dump="), S))
-    {
-        CVarRGLDebugObjectHitsDumpDir->Set(*S, SetBy);
-    }
-    if (FParse::Value(CommandLine, TEXT("-rgl-debug-object-hits-count-all="), I))
-    {
-        CVarRGLDebugObjectHitsCountAll->Set(I, SetBy);
     }
     if (FParse::Value(CommandLine, TEXT("-rgl-scene-sync-clock="), I))
     {
@@ -4317,14 +4299,13 @@ void FRGLSceneManager::RefreshObjectIds(bool bForce)
         NewIds.Add(Key, Id);
         return Id;
     };
-    int32 Tagged = 0;
     for (auto& Pair : EntityMap)
     {
         FEntityInfo& Info = Pair.Value;
         UStaticMeshComponent* Comp = Info.Component.Get();
         if (Info.ObjectId != 0 || !Info.Entity || !Comp) continue;
         const int32 Id = IdFor(Comp->GetOwner());
-        if (Id > 0 && ApplyObjectId(Info.Entity, Id)) { Info.ObjectId = Id; ++Tagged; }
+        if (Id > 0 && ApplyObjectId(Info.Entity, Id)) { Info.ObjectId = Id; }
     }
     for (auto& Pair : ISMCEntityMap)
     {
@@ -4334,7 +4315,7 @@ void FRGLSceneManager::RefreshObjectIds(bool bForce)
         const int32 Id = IdFor(Comp->GetOwner());
         if (Id <= 0) continue;
         Group.ObjectId = Id;
-        for (rgl_entity_t Entity : Group.Entities) { ApplyObjectId(Entity, Id); ++Tagged; }
+        for (rgl_entity_t Entity : Group.Entities) { ApplyObjectId(Entity, Id); }
     }
     for (auto& Pair : SkeletalEntityMap)
     {
@@ -4344,12 +4325,7 @@ void FRGLSceneManager::RefreshObjectIds(bool bForce)
         const int32 Id = IdFor(Comp->GetOwner());
         if (Id <= 0) continue;
         Info.ObjectId = Id;   // an entity made later gets it at creation
-        if (Info.Entity && ApplyObjectId(Info.Entity, Id)) ++Tagged;
-    }
-    if (Tagged > 0)
-    {
-        EmitSceneLine(FString::Printf(TEXT("rgl_object_ids_refreshed t=%.3f owners=%d entities=%d objects=%d"),
-            CurrentSimTime, NewIds.Num(), Tagged, FMath::Max(0, CarlaIdByObjectId.Num() - 1)));
+        if (Info.Entity) ApplyObjectId(Info.Entity, Id);
     }
 }
 
@@ -5832,18 +5808,6 @@ int32 FRGLSceneManager::GetHitDumpEvery()
 {
     ApplySceneCommandLineOverrides();
     return FMath::Max(1, CVarRGLDebugHitDumpEvery.GetValueOnGameThread());
-}
-
-FString FRGLSceneManager::GetObjectHitsDumpDir()
-{
-    ApplySceneCommandLineOverrides();
-    return CVarRGLDebugObjectHitsDumpDir.GetValueOnGameThread();
-}
-
-bool FRGLSceneManager::GetObjectHitsCountAll()
-{
-    ApplySceneCommandLineOverrides();
-    return CVarRGLDebugObjectHitsCountAll.GetValueOnGameThread() != 0;
 }
 
 #if !UE_BUILD_SHIPPING

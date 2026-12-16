@@ -96,13 +96,11 @@ struct FRGLSession
     // ---- tier4: object-level returns (IRGLBackend::SetObjectHitCounting / GetObjectHits) ----
     bool bVisibilityOnly = false;              // Config.bVisibilityOnly: traces a ray subset, only counts (always)
     bool bCountObjectHits = false;             // CountYieldNode is attached and read back after each capture
-    bool bCountingByCVar = false;              // rgl.Debug.ObjectHitsCountAll turned the counting on
     rgl_node_t CountYieldNode = nullptr;       // Yield(ENTITY_ID_I32), child of CompactNode
     bool bCountPending = false;                // a counted capture ran; its ids are not read back yet
     uint64 PendingFrame = 0;                   // GFrameCounter of that capture
     double PendingSceneTime = 0.0;             // simulation time of that frame (s)
     int32 PendingRaysCast = 0;
-    FVector PendingSensorCm = FVector::ZeroVector;   // sensor location of that capture (debug dump)
     FRGLObjectHits LatestHits;                 // the latest counted capture read back
     bool bCountFailureReported = false;
     TArray<int32> EntityIdScratch;
@@ -170,13 +168,13 @@ public:
     virtual void RequestSceneSync(UWorld* World) override;
 
 private:
-    /// tier4: reads the ids of the session's counted capture back and counts them (LatestHits; the debug dump line).
+    /// tier4: reads the ids of the session's counted capture back and counts them (LatestHits).
     /// No-op without a capture pending. Called before anything reruns the session's graph (its next Tick), by
     /// GetObjectHits and before the counting branch goes.
     void SettleObjectHits(FRGLSession* Session) const;
     /// tier4: uploads the visibility subset of the full pattern GenerateRayPattern just made (TotalRays rays). Returns the
     /// subset's ray count (0 on failure).
-    int32 UploadVisibilityPattern(FRGLSession* Session, int32 TotalRays, float DeltaSeconds);
+    int32 UploadVisibilityPattern(FRGLSession* Session, int32 TotalRays);
 
     double SimulationTime = -1.0;  // Elapsed since episode start; -1 = not set
     carla::ros2::StampClockRuntime* StampClock = nullptr;  // wall stamp mode only (see SetStampClock)

@@ -373,11 +373,6 @@ public:
     /// Scene-wide diagnostics (see FRGLSceneDiagnostics); bValid once the scene was initialized.
     void GetSceneDiagnostics(FRGLSceneDiagnostics& Out) const;
 
-    /// Debug: rgl.Debug.ObjectHitsDumpDir (empty = off; one JSON line per counted capture) and
-    /// rgl.Debug.ObjectHitsCountAll (count the object hits of every RGL lidar session).
-    static FString GetObjectHitsDumpDir();
-    static bool GetObjectHitsCountAll();
-
 #if !UE_BUILD_SHIPPING
     /// Replaces the CARLA actor lookup (registry of the current episode) of the object ids: returns true and the id when
     /// Actor itself counts as a CARLA actor. Unset = the registry.

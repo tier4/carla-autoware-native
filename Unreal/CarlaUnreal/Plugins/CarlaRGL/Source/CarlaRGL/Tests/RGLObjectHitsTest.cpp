@@ -3,7 +3,7 @@
 // GetSceneDiagnostics / RequestSceneSync) and the visibility-only lidar's ray subset.
 //   CarlaRGL.ObjectHits.Sampling   pure: the subset of RGLVisibilitySampling (stride, lattice shift, realized ratio,
 //                                   determinism, coverage of steps and rings)
-//   CarlaRGL.ObjectHits.Count      pure: RGLObjectHits::Count and the dump line
+//   CarlaRGL.ObjectHits.Count      pure: RGLObjectHits::Count
 //   CarlaRGL.ObjectHits.EntityIds  GPU: object ids on static, ISM and late-registered entities, counted on a minimal graph
 //   CarlaRGL.ObjectHits.Skeletal   GPU: skeletal ids across a recreated entity, coverage, the budget raise
 //   CarlaRGL.ObjectHits.Sessions   GPU: full-resolution counting vs the emitted cloud, visibility-only sessions
@@ -22,11 +22,6 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "HAL/IConsoleManager.h"
-#include "HAL/FileManager.h"
-#include "HAL/PlatformProcess.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
 #include <util/ue-header-guard-end.h>
 
 #if WITH_DEV_AUTOMATION_TESTS && defined(WITH_RGL)
@@ -40,7 +35,6 @@
 #include <rgl/api/core.h>
 
 #include <set>
-#include <unistd.h>
 
 namespace RGLObjectHitsTests
 {
@@ -170,12 +164,6 @@ bool FObjectHitsCountTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("scratch left zeroed"), bZero);
     RGLObjectHits::Count(Ids, 0, Table, 4, Scratch, C);
     TestTrue(TEXT("empty capture"), C.Total == 0 && C.Unattributed == 0 && C.ByActor.empty());
-    RGLObjectHits::Count(Ids, 3, Table, 4, Scratch, C);
-    const std::string Line = RGLObjectHits::JsonLine("RGL\"Lidar", "full_resolution", 12, 1.5, 100, 1000, C, 3);
-    TestEqual(TEXT("json line"), FString(UTF8_TO_TCHAR(Line.c_str())),
-        FString(TEXT("{\"sensor\":\"RGL\\\"Lidar\",\"source\":\"full_resolution\",\"frame\":12,\"scene_time\":1.500000,"
-                     "\"rays_cast\":100,\"rays_full\":1000,\"total\":3,\"unattributed\":0,\"emitted\":3,"
-                     "\"hits\":{\"7\":1,\"42\":2}}")));
     return true;
 }
 
@@ -500,10 +488,6 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
     UStaticMesh* Cube = LoadMeshReady(kCube); if (!TestNotNull(TEXT("cube"), Cube)) return false;
     // The two rejected sessions of each case log an error each (ratio 0, unknown sampling).
     AddExpectedError(TEXT("visibility-only session rejected"), EAutomationExpectedErrorFlags::Contains, 2);
-    const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Automation"), TEXT("RGLObjectHits")));
-    IFileManager::Get().DeleteDirectory(*Dir, false, true);
-    FStringCVarGuard DumpGuard(TEXT("rgl.Debug.ObjectHitsDumpDir"));
-    IConsoleManager::Get().FindConsoleVariable(TEXT("rgl.Debug.ObjectHitsDumpDir"))->Set(*Dir, ECVF_SetByCode);
 
     const FVector SensorCm = BaseFor(87);
     FRGLSceneManager& SM = FRGLSceneManager::GetInstance(World);
@@ -589,28 +573,6 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
         for (FRGLSessionHandle H : All) Backend.DestroySession(H);
     };
     RunCase(TEXT("firing"));
-
-    // The dump: one line per counted capture; emitted equals total for full-resolution lines.
-    TArray<FString> Lines;
-    const FString Path = FPaths::Combine(Dir, FString::Printf(TEXT("object_hits_%d.jsonl"), static_cast<int>(getpid())));
-    TestTrue(TEXT("dump written"), FFileHelper::LoadFileToStringArray(Lines, *Path));
-    int32 FullLines = 0, LightLines = 0, Mismatch = 0;
-    for (const FString& L : Lines)
-    {
-        if (!L.Contains(TEXT("TestLidar_"))) continue;
-        if (L.Contains(TEXT("\"source\":\"full_resolution\"")))
-        {
-            ++FullLines;
-            FString Total, Emitted;
-            L.Split(TEXT("\"total\":"), nullptr, &Total); L.Split(TEXT("\"emitted\":"), nullptr, &Emitted);
-            Mismatch += FCString::Atoi(*Total) != FCString::Atoi(*Emitted);
-        }
-        else if (L.Contains(TEXT("\"source\":\"lightweight\""))) ++LightLines;
-    }
-    AddInfo(FString::Printf(TEXT("dump: %s full=%d lightweight=%d"), *Path, FullLines, LightLines));
-    TestEqual(TEXT("dump: one full-resolution line"), FullLines, 1);
-    TestEqual(TEXT("dump: four lightweight lines"), LightLines, 4);
-    TestEqual(TEXT("dump: emitted = total"), Mismatch, 0);
 
     for (AActor* A : Spawned) if (IsValid(A)) A->Destroy();
     SM.SyncStaticNow_ForTest(World, T + 1.0);

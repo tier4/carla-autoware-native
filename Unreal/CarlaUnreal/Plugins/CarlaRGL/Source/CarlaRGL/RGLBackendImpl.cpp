@@ -30,7 +30,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unistd.h>   // getpid (object hits dump file name)
 
 // ============================================================================
 // Helper macros
@@ -490,11 +489,6 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
         else if (Stride <= 0) Reason = "invalid_ray_ratio";
         else if (!RGLVisibilitySampling::ParseStrategy(TCHAR_TO_UTF8(*Config.VisibilitySampling), Strategy))
             Reason = "unknown_sampling";
-        RglBackendEmitLine(FString::Printf(
-            TEXT("rgl_visibility_session sensor=%s session=0x%llx %s=%s ratio=%.6f stride=%d sampling=%s"),
-            *Config.SensorName, static_cast<unsigned long long>(reinterpret_cast<UPTRINT>(Session)),
-            Reason ? TEXT("rejected") : TEXT("accepted"), Reason ? UTF8_TO_TCHAR(Reason) : TEXT("1"),
-            Config.VisibilityRayRatio, Stride, *Config.VisibilitySampling));
         if (Reason)
         {
             UE_LOG(LogTemp, Error, TEXT("RGL: visibility-only session rejected: %s"), UTF8_TO_TCHAR(Reason));
@@ -1406,23 +1400,8 @@ FRGLTickResult FRGLBackendImpl::Tick(
                                  UdpPendingSessions.end());
     }
 
-    // 0b. tier4: object-level returns. The previous counted capture is read back before this run overwrites it; the
-    // debug switch rgl.Debug.ObjectHitsCountAll turns the counting of full-resolution sessions on and off.
+    // 0b. tier4: object-level returns. The previous counted capture is read back before this run overwrites it.
     SettleObjectHits(Session);
-    if (!Session->bVisibilityOnly)
-    {
-        const bool bCountAll = FRGLSceneManager::GetObjectHitsCountAll();
-        if (bCountAll && !Session->bCountObjectHits)
-        {
-            SetObjectHitCounting(Handle, true);
-            Session->bCountingByCVar = Session->bCountObjectHits;
-        }
-        else if (!bCountAll && Session->bCountingByCVar)
-        {
-            SetObjectHitCounting(Handle, false);
-            Session->bCountingByCVar = false;
-        }
-    }
 
     // 1. Update scene geometry (only dynamic entities, frame-cached)
     UWorld* World = Session->World.Get();
@@ -1474,7 +1453,7 @@ FRGLTickResult FRGLBackendImpl::Tick(
         if (Session->bVisibilityOnly)
         {
             // tier4: the subset of the full pattern (rays, ranges, mask); no ring ids.
-            const int32 SubsetRays = UploadVisibilityPattern(Session, TotalRays, EffectiveDelta);
+            const int32 SubsetRays = UploadVisibilityPattern(Session, TotalRays);
             if (SubsetRays <= 0)
             {
                 return Result;
@@ -1623,7 +1602,6 @@ FRGLTickResult FRGLBackendImpl::Tick(
         Session->PendingFrame = GFrameCounter;
         Session->PendingSceneTime = (SimulationTime >= 0.0) ? SimulationTime : (World ? World->GetTimeSeconds() : -1.0);
         Session->PendingRaysCast = Session->CachedTotalRays;
-        Session->PendingSensorCm = SensorWorldTransform.GetLocation();
     }
 
     // 6. Collect results only if caller needs them
@@ -1673,34 +1651,6 @@ FRGLTickResult FRGLBackendImpl::Tick(
 // ============================================================================
 // tier4: object-level returns (SetObjectHitCounting / GetObjectHits / coverage / RequestSceneSync)
 // ============================================================================
-
-namespace
-{
-/// rgl.Debug.ObjectHitsDumpDir: <dir>/object_hits_<pid>.jsonl, opened at the first line (and again when the directory
-/// changes), one line per counted capture, flushed per line.
-void RglWriteObjectHitsLine(const FString& Dir, const std::string& Line)
-{
-    static FString OpenDir;
-    static FString OpenPath;
-    static std::FILE* File = nullptr;
-    // Reopened when the directory changes or the file was removed (a test or a script cleaning the directory).
-    if (Dir != OpenDir || !File || !IFileManager::Get().FileExists(*OpenPath))
-    {
-        if (File) { std::fclose(File); File = nullptr; }
-        OpenDir = Dir;
-        IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
-        OpenPath = FPaths::Combine(Dir, FString::Printf(TEXT("object_hits_%d.jsonl"), static_cast<int>(getpid())));
-        File = std::fopen(TCHAR_TO_UTF8(*OpenPath), "a");
-        RglBackendEmitLine(FString::Printf(TEXT("rgl_object_hits_dump ok=%d path=%s"), File ? 1 : 0, *OpenPath));
-    }
-    if (File)
-    {
-        std::fputs(Line.c_str(), File);
-        std::fputc('\n', File);
-        std::fflush(File);
-    }
-}
-}
 
 void FRGLBackendImpl::SettleObjectHits(FRGLSession* Session) const
 {
@@ -1766,33 +1716,9 @@ void FRGLBackendImpl::SettleObjectHits(FRGLSession* Session) const
     {
         Hits.HitsByActorId.Add(Pair.first, Pair.second);
     }
-
-    const FString DumpDir = FRGLSceneManager::GetObjectHitsDumpDir();
-    if (!DumpDir.IsEmpty())
-    {
-        // emitted = the points of the sensor's own point cloud (the compacted cloud its yield and ROS 2 branch get):
-        // the counted total must equal it. -1 for a visibility-only session (no point cloud).
-        int64 Emitted = -1;
-        int32_t PointCount = 0;
-        if (Session->YieldNode &&
-            rgl_graph_get_result_size(Session->YieldNode, RGL_FIELD_XYZ_VEC3_F32, &PointCount, nullptr) == RGL_SUCCESS)
-        {
-            Emitted = PointCount;
-        }
-        // role (role_name), session (as in the hit dump's file names), sensor location in CARLA m (y keeps its sign).
-        char Pose[160];
-        std::snprintf(Pose, sizeof(Pose), ",\"session\":\"0x%llx\",\"pose\":[%.4f,%.4f,%.4f]",
-            static_cast<unsigned long long>(reinterpret_cast<UPTRINT>(Session)),
-            Session->PendingSensorCm.X * RGLCoord::UE_TO_RGL, Session->PendingSensorCm.Y * RGLCoord::UE_TO_RGL,
-            Session->PendingSensorCm.Z * RGLCoord::UE_TO_RGL);
-        const std::string Extra = "\"role\":" + RGLObjectHits::JsonString(TCHAR_TO_UTF8(*Session->Config.SensorRole)) + Pose;
-        RglWriteObjectHitsLine(DumpDir, RGLObjectHits::JsonLine(TCHAR_TO_UTF8(*Session->Config.SensorName),
-            Session->bVisibilityOnly ? "lightweight" : "full_resolution", Hits.Frame, Hits.SceneTimeSeconds,
-            Hits.RaysCast, Hits.RaysFullPattern, Counts, Emitted, Extra));
-    }
 }
 
-int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 TotalRays, float DeltaSeconds)
+int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 TotalRays)
 {
     const FLidarDescription& Desc = Session->Config.LidarDesc;
     const int32 Channels = static_cast<int32>(Desc.Channels);
@@ -1856,12 +1782,6 @@ int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 Total
     Session->RayRanges.Empty();
     Session->RayMask.Empty();
 
-    RglBackendEmitLine(FString::Printf(
-        TEXT("rgl_visibility_pattern sensor=%s session=0x%llx sampling=%s stride=%d shift=%d steps=%d channels=%d "
-             "rays_cast=%d rays_full=%d realized_ratio=%.6f step_deg=%.4f dt=%.4f"),
-        *Session->Config.SensorName, static_cast<unsigned long long>(reinterpret_cast<UPTRINT>(Session)),
-        UTF8_TO_TCHAR(RGLVisibilitySampling::StrategyName(Session->VisibilityStrategy)), K, Session->VisibilityShift,
-        Steps, Channels, Subset, TotalRays, static_cast<double>(Subset) / TotalRays, Session->PatternStepDeg, DeltaSeconds));
     return Subset;
 }
 
@@ -1926,9 +1846,6 @@ void FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
         Session->bCountObjectHits = false;
         Session->bCountPending = false;
     }
-    RglBackendEmitLine(FString::Printf(TEXT("rgl_object_hits sensor=%s session=0x%llx counting=%d"),
-        *Session->Config.SensorName, static_cast<unsigned long long>(reinterpret_cast<UPTRINT>(Session)),
-        Session->bCountObjectHits ? 1 : 0));
 }
 
 bool FRGLBackendImpl::GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) const
