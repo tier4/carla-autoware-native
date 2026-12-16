@@ -164,9 +164,9 @@ struct ClassificationOverrides {
 
 /// Autoware label of a CARLA actor. Order: walker -> PEDESTRIAN; blueprint
 /// override; vehicle base_type; semantic tags of the actor (Rider and
-/// Pedestrians ignored: a rider belongs to its two-wheeler, as in the TIER IV
-/// annotation spec v4.2); two wheels -> MOTORCYCLE; otherwise UNKNOWN.
-/// "van" maps to CAR (the spec's car class includes vans).
+/// Pedestrians ignored: a ridden two-wheeler is one object, rider included);
+/// two wheels -> MOTORCYCLE; otherwise UNKNOWN. "van" maps to CAR (Autoware's
+/// CAR covers passenger vans; TRUCK is for goods vehicles).
 inline uint8_t Classify(const ClassificationInput &in, const ClassificationOverrides &overrides) {
   if (in.is_walker) {
     return PEDESTRIAN;

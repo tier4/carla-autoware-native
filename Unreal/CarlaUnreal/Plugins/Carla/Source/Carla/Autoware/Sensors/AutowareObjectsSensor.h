@@ -21,7 +21,7 @@ struct FAutowareObjectsSensorState;
 /// base_link. At a fixed sample period it publishes, in the Autoware map frame:
 ///   - /perception/object_recognition/ground_truth/objects (TrackedObjects): every
 ///     vehicle and walker in range, with a stable UUID, an annotation-style
-///     oriented box (yaw only, as the TIER IV 3D annotation spec v4.2),
+///     oriented box (yaw only: no roll or pitch, also on slopes),
 ///     velocity and class;
 ///   - .../ground_truth/object_visibility (carla_autoware_msgs/ObjectLidarVisibilityArray):
 ///     the LiDAR returns each object got from the RGL lidars on the ego (exact

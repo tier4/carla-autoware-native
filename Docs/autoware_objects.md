@@ -74,9 +74,9 @@ Each `TrackedObject`:
 - **Objects**: CARLA vehicles and walkers registered in the episode, in range, the ego excluded.
   Dormant actors (streamed out of a large map) are not published.
 - **Box** (`Shape.BOUNDING_BOX`, `dimensions` = full length, width, height): the yaw-only box that
-  encloses CARLA's actor bounding box, as the TIER IV 3D annotation spec v4.2 draws boxes (yaw only, no
-  roll or pitch even on slopes). For an upright vehicle it is CARLA's box itself. Walker boxes are at
-  least 0.4 m x 0.4 m (the spec's minimum).
+  encloses CARLA's actor bounding box, with yaw only (no roll or pitch, also on slopes), as 3D
+  object boxes are drawn for perception datasets. For an upright vehicle it is CARLA's box itself.
+  Walker boxes are at least 0.4 m x 0.4 m.
 - **Pose**: the box centre in the map frame; orientation is the actor's heading (yaw only).
   `orientation_availability` is `AVAILABLE`.
 - **Class** (`ObjectClassification`, probability 1): walker -> `PEDESTRIAN`; then

@@ -62,7 +62,8 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kCmToM = 0.01;
 /// Frames of object snapshots kept for LiDAR captures that arrive a frame late.
 constexpr int32 kSnapshotFrames = 8;
-/// Pedestrian boxes are at least this large (TIER IV 3D annotation spec v4.2).
+/// Pedestrian boxes are at least this long and wide (a walker's mesh box can be
+/// thinner than the space a walking person takes).
 constexpr double kMinPedestrianSize = 0.4;
 
 std::string ToStd(const FString &S) { return std::string(TCHAR_TO_UTF8(*S)); }
@@ -334,7 +335,7 @@ namespace
 {
 
 /// Axis-aligned extent (half sizes) of an oriented box seen in a yaw-only
-/// frame: the box of the object as the annotation spec draws it (yaw only),
+/// frame: the box of the object drawn with yaw only, as 3D object boxes are,
 /// tight around the engine's (possibly pitched or rolled) box.
 FVector HeadingFrameExtent(const FTransform &BoxWorld, const FVector &Extent, const FVector &Forward)
 {
