@@ -14,6 +14,9 @@ and libcrypto.so.3. The included Release SDK was built for Linux x86-64
 with CUDA architecture 89. The library is loaded only when TGL is selected.
 The existing RGL setup and build instructions still apply.
 
+See [Choosing between RGL and TGL](#choosing-between-rgl-and-tgl) for
+return modes, noise, motion and packet timing.
+
 ## Running a rig
 
 Start the server with the desired flags. Use a dedicated synchronous world.
@@ -90,3 +93,99 @@ The adapter maps CARLA tags and
 material names to the closest available classes. Imported assets can require
 additional mappings. The table is an empirical model, not ground truth for
 every material.
+
+## Choosing between RGL and TGL
+
+Use **RGL** for CARLA point-cloud consumers, Velodyne presets, or tests
+that need distinct echoes at object edges. Use **TGL** to exercise a Hesai
+UDP receiver with model-specific firing times, packet pacing and sensor
+control requests. Both run inside CARLA and use GPU ray tracing with OptiX.
+
+This comparison covers the CARLA adapters on this branch. RGL packet
+output requires the [optional UDP extension](../rgl/udp_raw_packets.md).
+Its behavior depends on the extension revision and applied patches.
+
+| Feature | RGL with UDP extension | TGL |
+| --- | --- | --- |
+| UDP models | Velodyne VLP16, VLP32C and VLS128, plus supported Hesai presets | Hesai OT128, QT128C2X and PandarXT-32 |
+| Sensor setup | Separate actors with blueprint attributes and presets | One actor drives the sensors in an external profile |
+| Outputs | CARLA point clouds, native ROS 2 where supported, and optional UDP | Direct UDP. Use a driver such as Nebula for ROS 2 points |
+| Scene updates | CARLA scene and actor transforms | Static geometry cached at startup. Movable, skeletal and ego geometry updated per world tick |
+| Scan motion | The adapter supplies one sensor transform per capture | The adapter samples the physics body at 4 kHz and the SDK evaluates motion at firing time |
+| Firing pattern | Preset ray layouts, periodic ranges and masks, including a high-resolution preset | Model firing schedules, per-channel timing, high-resolution mode and model-specific field-of-view controls |
+| Beam divergence | Configurable horizontal and vertical spread, off by default in the Python preset helper | One ray per firing |
+| Intensity | RGL intensity and return selection depend on the scene and beam settings | Zero by default. Optional class and range calibration supplies reflectivity for the hit |
+| Range noise | Configurable Gaussian base deviation and distance slope | Fitted per-model range curves with incidence-angle and channel factors |
+| Direction noise | Configurable rotation axis, applied to rays or hit points | Model-specific elevation noise applied before tracing |
+| UDP delivery | Packets emitted in batches per capture in the compared extension | Sender threads schedule individual packets against a clock |
+| Driver control | The UDP extension alone does not serve sensor control requests | PTC calibration queries over TCP and a simulated QT128C2X HTTP power response |
+
+### What Dual returns mean
+
+Consider a sign at 10 m in front of a wall at 30 m. The central ray hits
+the sign. Some rays in a divergent beam pass its edge and reach the wall.
+For a model supporting First and Last, the possible results are:
+
+| Requested return | RGL with divergence and hits on both surfaces | TGL |
+| --- | --- | --- |
+| First | 10 m | 10 m |
+| Last | 30 m | 10 m |
+| First and Last | 10 m and 30 m | 10 m and 10 m |
+
+This example ignores noise. RGL can trace 58 rays per firing with
+divergence enabled. With divergence disabled, this adapter falls back from
+a dual mode to a single return. Check the [model-specific return modes](../rgl/udp_raw_packets.md#return-mode-whitelist-important)
+before choosing a preset.
+
+TGL traces the nearest opaque surface. Dual mode repeats that echo in both
+slots. Enabling reflectivity changes the reported value, but cannot reveal
+the wall or select a stronger echo behind the sign.
+RGL can select Strongest by intensity across hits. In TGL,
+Last and Strongest refer to the same nearest hit. A dual packet decoding
+test alone cannot establish that a simulator produced distinct returns.
+
+### Noise settings
+
+With noise enabled, the RGL Python presets use a 20 mm base range standard
+deviation, zero distance slope and a 0.05730° angular standard deviation
+about the Y axis. TGL perturbs sensor-frame elevation before ray tracing.
+Its elevation standard deviations are 0.0025° for OT128, 0.010° for
+QT128C2X and 0° for PandarXT-32. The axes differ, so these values alone
+cannot rank point accuracy. TGL also applies range noise to PandarXT-32.
+
+### Packet and timing checks
+
+Both backends can generate UDP payloads on the GPU. The host sends the
+datagrams. These TGL capabilities depend on the selected model.
+All three TGL models encode range in 4 mm units. Payload sizes exclude
+IP and UDP headers.
+
+| TGL model | UDP payload | Notable behavior |
+| --- | ---: | --- |
+| OT128 | 861 bytes | Firing table, channel-specific ranges and optional high resolution |
+| QT128C2X | 1,127 bytes | Alternating firing groups, group field-of-view limits and HTTP power query |
+| PandarXT-32 | 1,080 bytes | Per-channel firing offsets and configured rotation speed in the packet |
+
+TGL computes body, functional safety and tail CRCs for OT128 and QT128C2X.
+The RGL UDP implementation used for comparison leaves the functional
+safety CRC at zero. Check your extension revision before enabling strict
+CRC validation. TGL can omit packets when the field of view excludes all their
+firings. Compare sequence numbers and expected packet counts using the same
+model, rotation speed, resolution, field of view and return mode.
+
+Distinguish three times when diagnosing a scan:
+
+1. **Firing time** determines which pose a ray sees. Simulated motion
+   distortion still needs downstream deskewing to align all points to one reference time.
+2. **Packet time** is the timestamp encoded for the driver. The RGL adapter
+   can apply a capture time offset in wall stamp mode. TGL uses CARLA
+   episode time for motion submissions and bypasses that RGL offset path.
+3. **Arrival time** depends on packet scheduling, OS load and buffering.
+   Increasing packet timestamps can coexist with a burst at the receiver.
+   TGL schedules individual sends, but cannot guarantee uniform arrival.
+
+Use [the Nebula integration checks](../rgl/phase2_nebula_e2e.md) for RGL.
+For TGL, configure the corresponding driver model and calibration, then
+compare decoded point times and receiver inter-arrival times separately.
+This feature comparison does not establish a GPU throughput, latency or
+packet-loss advantage for either backend.
