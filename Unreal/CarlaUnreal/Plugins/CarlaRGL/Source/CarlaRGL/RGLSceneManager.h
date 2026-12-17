@@ -47,6 +47,7 @@
 #include <util/ue-header-guard-end.h>
 
 #include "RGLSelfCutout.h"
+#include "RGLReflectance.h"
 
 // Forward declarations
 class UWorld;
@@ -686,7 +687,24 @@ private:
     struct FCachedMesh
     {
         rgl_mesh_t Mesh = nullptr;
+        /// Set when the mesh was uploaded with reflectance UVs (render LOD0): its entities get an intensity texture.
+        RGLReflectance::FLayout Reflectance;
     };
+
+    /// Intensity textures of reflectance entities, keyed by mesh and component materials (shared by entities with
+    /// the same materials). Destroyed with the scene.
+    TMap<FString, rgl_texture_t> ReflectanceTextures;
+    /// Reflectance layouts of uploaded skeletal meshes (same key as SkeletalMeshCache).
+    TMap<FSkeletalMeshKey, RGLReflectance::FLayout> SkeletalReflectance;
+
+    /// Upload StaticMesh from its render LOD0 with remapped UV0 when one of its sections has a reflectance texture
+    /// (RGLReflectance.h). nullptr when not applicable or the render data cannot be read: UploadMesh then goes on as
+    /// before.
+    rgl_mesh_t UploadReflectanceMesh(UStaticMesh* StaticMesh);
+    /// Give Entity the intensity texture of Layout with the component's materials (no-op for an unset layout).
+    void ApplyReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const UObject* Mesh, const RGLReflectance::FLayout& Layout);
+    /// ApplyReflectance for an entity of a cached static mesh.
+    void ApplyStaticReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const FObjectKey& MeshKey, const UObject* Mesh);
     TMap<FObjectKey, FCachedMesh> MeshCache;
 
     /// Retry failed assets after 16 syncs: transient streaming/upload failures can recover without

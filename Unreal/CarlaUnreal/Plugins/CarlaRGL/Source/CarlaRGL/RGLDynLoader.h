@@ -21,6 +21,11 @@ namespace RGLDynLoader
     // (not an extension); the skeletal scene path auto-disables when false.
     bool IsSkeletalApiAvailable();
 
+    // True when the four intensity-texture entry points (rgl_mesh_set_texture_coords, rgl_texture_create,
+    // rgl_texture_destroy, rgl_entity_set_intensity_texture) resolved. Core RGL API; lidar reflectance textures
+    // (RGLReflectance.h) are applied only when true.
+    bool IsTextureApiAvailable();
+
     // True when the optional rgl_node_points_udp_publish_set_time_offset (per-capture
     // packet time offset of the UDP extension) resolved. Older libraries lack it.
     bool IsUdpTimeOffsetAvailable();

@@ -8,6 +8,7 @@
 #include "CarlaRGLModule.h"
 #include "RGLSkeletalMeshExtractor.h"
 #include "RGLDynLoader.h"
+#include "RGLReflectance.h"
 
 #include <cstdio>   // Shipping breadcrumbs: NO_LOGGING compiles UE_LOG out (precedent: RGLDynLoader.cpp)
 
@@ -25,6 +26,8 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Rendering/PositionVertexBuffer.h"
+#include "Rendering/StaticMeshVertexBuffer.h"
+#include "Materials/MaterialInterface.h"
 #include "StaticMeshResources.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/AggregateGeom.h"
@@ -570,6 +573,14 @@ FRGLSceneManager::~FRGLSceneManager()
         }
     }
     MeshCache.Empty();
+    for (auto& Pair : ReflectanceTextures)
+    {
+        if (Pair.Value)
+        {
+            rgl_texture_destroy(Pair.Value);
+        }
+    }
+    ReflectanceTextures.Empty();
     MeshRefCounts.Empty();
     IdleMeshLru.Empty();
     PendingCreates.Empty();
@@ -1540,6 +1551,264 @@ static bool ExtractFromGPUBuffer(UStaticMesh* StaticMesh,
     return true;
 }
 
+// ============================================================================
+// Lidar reflectance textures (RGLReflectance.h)
+// ============================================================================
+
+/// Copy an RHI buffer to the CPU (game thread; flushes rendering, as ExtractFromGPUBuffer).
+static bool ReadBackBuffer(const FBufferRHIRef& Buffer, TArray<uint8>& Out)
+{
+    if (!Buffer.IsValid() || Buffer->GetSize() == 0)
+    {
+        return false;
+    }
+    const uint32 Size = Buffer->GetSize();
+    Out.SetNumUninitialized(Size);
+    bool bRead = false;
+    FlushRenderingCommands();
+    ENQUEUE_RENDER_COMMAND(RGLReflectanceReadBack)([&](FRHICommandListImmediate& RHICmdList)
+    {
+        if (const void* Data = RHICmdList.LockBuffer(Buffer, 0, Size, RLM_ReadOnly))
+        {
+            FMemory::Memcpy(Out.GetData(), Data, Size);
+            RHICmdList.UnlockBuffer(Buffer);
+            bRead = true;
+        }
+    });
+    FlushRenderingCommands();
+    return bRead;
+}
+
+/// Render LOD0 of a static mesh: positions (cm, component space), triangle indices and UV0. CPU copies when the mesh
+/// keeps them, otherwise a GPU readback.
+static bool ReadRenderLOD0(UStaticMesh* StaticMesh, TArray<FVector3f>& OutPositions, TArray<uint32>& OutIndices,
+                           TArray<FVector2f>& OutUV0, FString& OutReason)
+{
+    const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData();
+    if (!RenderData || RenderData->LODResources.Num() == 0)
+    {
+        OutReason = TEXT("no render data");
+        return false;
+    }
+    const FStaticMeshLODResources& LOD = RenderData->LODResources[0];
+    const FPositionVertexBuffer& VB = LOD.VertexBuffers.PositionVertexBuffer;
+    const FStaticMeshVertexBuffer& SVB = LOD.VertexBuffers.StaticMeshVertexBuffer;
+    const uint32 NumVertices = VB.GetNumVertices();
+    if (NumVertices == 0 || SVB.GetNumVertices() != NumVertices || SVB.GetNumTexCoords() == 0)
+    {
+        OutReason = TEXT("no vertices or no UV channel in LOD0");
+        return false;
+    }
+    OutPositions.SetNumUninitialized(NumVertices);
+    OutUV0.SetNumUninitialized(NumVertices);
+    // CPU copies: kept when the mesh allows CPU access, and also whenever the RHI never took them (e.g. -nullrhi,
+    // which leaves the resource arrays in place). Test the data, not the flags.
+    if (VB.GetVertexData() != nullptr && SVB.GetTexCoordData() != nullptr && LOD.IndexBuffer.GetArrayView().Num() > 0)
+    {
+        for (uint32 i = 0; i < NumVertices; ++i)
+        {
+            OutPositions[i] = VB.VertexPosition(i);
+            OutUV0[i] = SVB.GetVertexUV(i, 0);
+        }
+        const FIndexArrayView View = LOD.IndexBuffer.GetArrayView();
+        OutIndices.SetNumUninitialized(View.Num());
+        for (int32 i = 0; i < View.Num(); ++i)
+        {
+            OutIndices[i] = View[i];
+        }
+    }
+    else
+    {
+        TArray<uint8> Bytes;
+        if (!ReadBackBuffer(VB.VertexBufferRHI, Bytes) || Bytes.Num() < int64(NumVertices) * int64(sizeof(FVector3f)))
+        {
+            OutReason = TEXT("position buffer readback failed");
+            return false;
+        }
+        const uint32 Stride = Bytes.Num() / NumVertices;
+        for (uint32 i = 0; i < NumVertices; ++i)
+        {
+            FMemory::Memcpy(&OutPositions[i], Bytes.GetData() + int64(i) * Stride, sizeof(FVector3f));
+        }
+        const bool bFull = SVB.GetUseFullPrecisionUVs();
+        const uint32 UVStride = SVB.GetNumTexCoords() * (bFull ? sizeof(FVector2f) : sizeof(FVector2DHalf));
+        if (!ReadBackBuffer(SVB.TexCoordVertexBuffer.VertexBufferRHI, Bytes) || Bytes.Num() < int64(NumVertices) * UVStride)
+        {
+            OutReason = TEXT("UV buffer readback failed");
+            return false;
+        }
+        for (uint32 i = 0; i < NumVertices; ++i)
+        {
+            const uint8* Element = Bytes.GetData() + int64(i) * UVStride;   // UV0 is the first of the vertex's UVs
+            if (bFull)
+            {
+                FMemory::Memcpy(&OutUV0[i], Element, sizeof(FVector2f));
+            }
+            else
+            {
+                FVector2DHalf Half;
+                FMemory::Memcpy(&Half, Element, sizeof(FVector2DHalf));
+                OutUV0[i] = FVector2f(Half);
+            }
+        }
+        const bool b32 = LOD.IndexBuffer.Is32Bit();
+        if (!ReadBackBuffer(LOD.IndexBuffer.IndexBufferRHI, Bytes))
+        {
+            OutReason = TEXT("index buffer readback failed");
+            return false;
+        }
+        const int32 NumIndices = Bytes.Num() / (b32 ? 4 : 2);
+        OutIndices.SetNumUninitialized(NumIndices);
+        for (int32 i = 0; i < NumIndices; ++i)
+        {
+            OutIndices[i] = b32 ? reinterpret_cast<const uint32*>(Bytes.GetData())[i] : reinterpret_cast<const uint16*>(Bytes.GetData())[i];
+        }
+    }
+    return true;
+}
+
+rgl_mesh_t FRGLSceneManager::UploadReflectanceMesh(UStaticMesh* StaticMesh)
+{
+    if (!RGLDynLoader::IsTextureApiAvailable() || !RGLReflectance::HasMappings())
+    {
+        return nullptr;
+    }
+    const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData();
+    if (!RenderData || RenderData->LODResources.Num() == 0)
+    {
+        return nullptr;
+    }
+    const FStaticMeshLODResources& LOD = RenderData->LODResources[0];
+    TArray<int32> MaterialIndex;
+    TArray<UMaterialInterface*> Materials;
+    for (const FStaticMeshSection& Section : LOD.Sections)
+    {
+        MaterialIndex.Add(Section.MaterialIndex);
+        Materials.Add(StaticMesh->GetMaterial(Section.MaterialIndex));
+    }
+    RGLReflectance::FLayout Layout;
+    if (!RGLReflectance::MakeLayout(StaticMesh, MaterialIndex, Materials, Layout))
+    {
+        return nullptr;   // no section has a reflectance texture: the mesh is uploaded as before
+    }
+    TArray<FVector3f> Positions;
+    TArray<uint32> Indices;
+    TArray<FVector2f> UV0;
+    FString Reason;
+    if (!ReadRenderLOD0(StaticMesh, Positions, Indices, UV0, Reason))
+    {
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: %s keeps the default intensity: %s"), *StaticMesh->GetPathName(), *Reason);
+        return nullptr;
+    }
+    // One copy of a vertex per section that uses it, with its UV0 remapped into that section's strip.
+    const int32 NumSections = LOD.Sections.Num();
+    TArray<rgl_vec3f> Vertices;
+    TArray<rgl_vec2f> UVs;
+    TArray<rgl_vec3i> Triangles;
+    TArray<int32> Copy;
+    int32 Clamped = 0;
+    for (int32 k = 0; k < NumSections; ++k)
+    {
+        const FStaticMeshSection& Section = LOD.Sections[k];
+        Copy.Init(-1, Positions.Num());
+        for (uint32 t = 0; t < Section.NumTriangles; ++t)
+        {
+            int32 Tri[3];
+            for (int32 c = 0; c < 3; ++c)
+            {
+                const int64 At = int64(Section.FirstIndex) + int64(t) * 3 + c;
+                const uint32 V = Indices.IsValidIndex(At) ? Indices[At] : MAX_uint32;
+                if (V >= static_cast<uint32>(Positions.Num()))
+                {
+                    UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: %s keeps the default intensity: index out of range in LOD0"), *StaticMesh->GetPathName());
+                    return nullptr;
+                }
+                if (Copy[V] < 0)
+                {
+                    Copy[V] = Vertices.Num();
+                    const FVector3f& P = Positions[V];
+                    Vertices.Add({ { P.X * RGLCoord::UE_TO_RGL, P.Y * RGLCoord::UE_TO_RGL, P.Z * RGLCoord::UE_TO_RGL } });
+                    bool bClamped = false;
+                    UVs.Add(RGLReflectance::RemapUV(UV0[V], k, NumSections, Layout.bConstant[k], bClamped));
+                    Clamped += bClamped ? 1 : 0;
+                }
+                Tri[c] = Copy[V];
+            }
+            Triangles.Add({ { Tri[0], Tri[1], Tri[2] } });
+        }
+    }
+    if (Vertices.Num() == 0 || Triangles.Num() == 0)
+    {
+        return nullptr;
+    }
+    rgl_mesh_t RGLMesh = nullptr;
+    if (RGL_PROBED("rgl_mesh_create", rgl_mesh_create(&RGLMesh, Vertices.GetData(), Vertices.Num(), Triangles.GetData(), Triangles.Num())) != RGL_SUCCESS || !RGLMesh)
+    {
+        return nullptr;
+    }
+    if (RGL_PROBED("rgl_mesh_set_texture_coords", rgl_mesh_set_texture_coords(RGLMesh, UVs.GetData(), UVs.Num())) != RGL_SUCCESS)
+    {
+        RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(RGLMesh)), TEXT("rgl_mesh_destroy"));
+        return nullptr;
+    }
+    const FObjectKey MeshKey(StaticMesh);
+    FCachedMesh& Cached = MeshCache.Add(MeshKey);
+    Cached.Mesh = RGLMesh;
+    Cached.Reflectance = Layout;
+    FailedMeshRetrySync.Remove(MeshKey);
+#if !UE_BUILD_SHIPPING
+    ++MeshUploads_ForTest;
+#endif
+    UE_LOG(LogCarlaRGL, Log, TEXT("RGL reflectance: %s from render LOD0, %d sections, %d triangles, %d UVs clamped"),
+           *StaticMesh->GetPathName(), NumSections, Triangles.Num(), Clamped);
+    return RGLMesh;
+}
+
+void FRGLSceneManager::ApplyReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const UObject* Mesh,
+                                        const RGLReflectance::FLayout& Layout)
+{
+    if (!Entity || !Layout.IsSet())
+    {
+        return;
+    }
+    TArray<UMaterialInterface*> Materials;
+    FString Key = Mesh ? Mesh->GetPathName() : FString();
+    for (int32 Slot : Layout.MaterialIndex)
+    {
+        UMaterialInterface* Material = Component ? Component->GetMaterial(Slot) : nullptr;
+        Materials.Add(Material);
+        Key += TEXT("|") + (Material ? Material->GetPathName() : FString());
+    }
+    rgl_texture_t* Texture = ReflectanceTextures.Find(Key);
+    if (!Texture)
+    {
+        TArray<uint8> Texels;
+        int32 Width = 0, Height = 0;
+        FString Unused;
+        rgl_texture_t Created = nullptr;
+        if (RGLReflectance::MakeEntityTexels(Mesh, Materials, Texels, Width, Height, Unused) &&
+            RGL_PROBED("rgl_texture_create", rgl_texture_create(&Created, Texels.GetData(), Width, Height)) != RGL_SUCCESS)
+        {
+            UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: rgl_texture_create failed for %s"), *Key);
+            Created = nullptr;
+        }
+        Texture = &ReflectanceTextures.Add(Key, Created);   // nullptr remembered too: the materials have no mapping
+    }
+    if (*Texture)
+    {
+        RGL_CHECK(RGL_PROBED("rgl_entity_set_intensity_texture", rgl_entity_set_intensity_texture(Entity, *Texture)));
+    }
+}
+
+void FRGLSceneManager::ApplyStaticReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const FObjectKey& MeshKey,
+                                              const UObject* Mesh)
+{
+    if (const FCachedMesh* Cached = MeshCache.Find(MeshKey))
+    {
+        ApplyReflectance(Entity, Component, Mesh, Cached->Reflectance);
+    }
+}
+
 rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
 {
     if (!StaticMesh)
@@ -1556,6 +1825,13 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
     if (IsMeshRetryDeferred(StaticMesh))
     {
         return nullptr;
+    }
+
+    // A mesh with a reflectance texture comes from its render LOD0 (UV0 and material sections); any other mesh, or
+    // one whose render data cannot be read, takes the extraction below as before.
+    if (rgl_mesh_t Reflective = UploadReflectanceMesh(StaticMesh))
+    {
+        return Reflective;
     }
 
     TArray<rgl_vec3f> Vertices;
@@ -2096,6 +2372,7 @@ bool FRGLSceneManager::RegisterComponent(UStaticMeshComponent* Component)
     const FTransform WorldTransform = Component->GetComponentTransform();
     rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(WorldTransform);
     RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+    ApplyStaticReflectance(Entity, Component, MeshKey, StaticMesh);
 
 #if !UE_BUILD_SHIPPING
     // [DEBUG] Log first 3 entities' positions
@@ -2229,6 +2506,7 @@ bool FRGLSceneManager::RegisterISMComponent(UInstancedStaticMeshComponent* Compo
 
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(ChosenTransforms[k]);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+        ApplyStaticReflectance(Entity, Component, MeshKey, StaticMesh);
 
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(Chosen[k]);
@@ -2878,6 +3156,7 @@ bool FRGLSceneManager::ReevaluateIsmGroup(UInstancedStaticMeshComponent* Compone
         }
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+        ApplyStaticReflectance(Entity, Component, Group.MeshKey, Component->GetStaticMesh());
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(i);
         Group.InstanceWorldTransforms.Add(InstanceTransform);
@@ -3676,6 +3955,7 @@ bool FRGLSceneManager::WpAddInstance(UInstancedStaticMeshComponent* Comp, int32 
     }
     rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
     RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+    ApplyStaticReflectance(Entity, Comp, MeshKey, Mesh);
     if (!Group)
     {
         FISMCEntityGroup NewGroup;
@@ -4133,6 +4413,38 @@ rgl_mesh_t FRGLSceneManager::GetOrUploadSkeletalMesh(USkeletalMesh* Mesh, int32&
     if (RGL_PROBED("rgl_mesh_create", rgl_mesh_create(&M, Data.Vertices.GetData(), Data.Vertices.Num(), Data.Indices.GetData(), Data.Indices.Num())) != RGL_SUCCESS || !M) { OutReason = TEXT("rgl_mesh_create failed"); return nullptr; }
     if (rgl_mesh_set_bone_weights(M, Data.Weights.GetData(), Data.Weights.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_bone_weights failed"); return nullptr; }
     if (rgl_mesh_set_restposes(M, Data.RestposesInv.GetData(), Data.RestposesInv.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_restposes failed"); return nullptr; }
+    // Reflectance textures: UV0 of each vertex remapped into the strip of its section (RGLReflectance.h).
+    if (RGLDynLoader::IsTextureApiAvailable() && RGLReflectance::HasMappings() && Data.UV0.Num() == Data.Vertices.Num())
+    {
+        TArray<UMaterialInterface*> Materials;
+        for (int32 Slot : Data.SectionMaterialIndex)
+        {
+            Materials.Add(Mesh->GetMaterials().IsValidIndex(Slot) ? Mesh->GetMaterials()[Slot].MaterialInterface.Get() : nullptr);
+        }
+        RGLReflectance::FLayout Layout;
+        if (RGLReflectance::MakeLayout(Mesh, Data.SectionMaterialIndex, Materials, Layout))
+        {
+            const int32 NumSections = Layout.MaterialIndex.Num();
+            TArray<rgl_vec2f> UVs;
+            UVs.SetNumUninitialized(Data.UV0.Num());
+            for (int32 v = 0; v < Data.UV0.Num(); ++v)
+            {
+                const int32 Section = Data.VertexSection.IsValidIndex(v) ? Data.VertexSection[v] : INDEX_NONE;
+                bool bClamped = false;
+                UVs[v] = Layout.bConstant.IsValidIndex(Section)
+                    ? RGLReflectance::RemapUV(Data.UV0[v], Section, NumSections, Layout.bConstant[Section], bClamped)
+                    : rgl_vec2f{ { 0.0f, 0.0f } };   // a vertex of no enabled section: never hit
+            }
+            if (RGL_PROBED("rgl_mesh_set_texture_coords", rgl_mesh_set_texture_coords(M, UVs.GetData(), UVs.Num())) == RGL_SUCCESS)
+            {
+                SkeletalReflectance.Add(Key, Layout);
+            }
+            else
+            {
+                UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: rgl_mesh_set_texture_coords failed for %s"), *Mesh->GetPathName());
+            }
+        }
+    }
     SkeletalMeshCache.Add(Key, M);
     UE_LOG(LogCarlaRGL, Log, TEXT("RGLSceneManager[skeletal] uploaded %s LOD=%d verts=%d tris=%d rawBones=%d"), *Mesh->GetName(), Data.LODIndex, Data.Vertices.Num(), Data.Indices.Num(), Data.RawBoneNum);
     // Shipping has NO_LOGGING, so the line above vanishes there. One stderr breadcrumb per process
@@ -4152,7 +4464,7 @@ void FRGLSceneManager::ReleaseSkeletalMeshReference(const FSkeletalMeshKey& Key)
     int32* Count = SkeletalMeshRefCounts.Find(Key); if (!Count) return;
     if (--(*Count) <= 0)
     {
-        if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key)) { if (*M) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(*M)), TEXT("rgl_mesh_destroy")); SkeletalMeshCache.Remove(Key); }
+        if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key)) { if (*M) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(*M)), TEXT("rgl_mesh_destroy")); SkeletalMeshCache.Remove(Key); SkeletalReflectance.Remove(Key); }
         SkeletalMeshRefCounts.Remove(Key);
     }
 }
@@ -4226,7 +4538,7 @@ void FRGLSceneManager::TeardownSkeletal()
     TArray<USkeletalMeshComponent*> Keys; SkeletalEntityMap.GetKeys(Keys);
     for (USkeletalMeshComponent* K : Keys) UnregisterSkeletalComponent(K);
     for (auto& P : SkeletalMeshCache) if (P.Value) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(P.Value)), TEXT("rgl_mesh_destroy"));
-    SkeletalMeshCache.Empty(); SkeletalMeshRefCounts.Empty();
+    SkeletalMeshCache.Empty(); SkeletalMeshRefCounts.Empty(); SkeletalReflectance.Empty();
     SkeletalSkipped.Empty(); SkeletalWarned.Empty();
 }
 
@@ -4277,6 +4589,10 @@ void FRGLSceneManager::UpdateSkeletalPoses()
             rgl_entity_t E = nullptr;
             if (rgl_entity_create(&E, Scene, *M) != RGL_SUCCESS || !E) { WarnSkeletalOnce(Comp, Info.SkeletalMesh, TEXT("rgl_entity_create failed; pending")); continue; }
             Info.Entity = E;   // identity transform; world-space poses follow. Never call rgl_entity_set_transform.
+            if (const RGLReflectance::FLayout* Layout = SkeletalReflectance.Find(FSkeletalMeshKey{ Info.SkeletalMesh, Info.LODIndex }))
+            {
+                ApplyReflectance(E, Comp, Info.SkeletalMesh, *Layout);
+            }
         }
         if (rgl_entity_set_pose_world(Info.Entity, Info.PoseScratch.GetData(), Info.RawBoneNum) != RGL_SUCCESS)
         {

@@ -17,6 +17,10 @@ struct FRGLSkeletalMeshData
     TArray<rgl_mat3x4f>        RestposesInv;  // per raw bone; inverse bind pose; RGL frame
     int32                      RawBoneNum = 0;
     int32                      LODIndex = -1;
+    // For reflectance textures (empty when the LOD keeps no CPU copy of its UVs):
+    TArray<FVector2f>          UV0;                   // per vertex
+    TArray<int32>              VertexSection;         // per vertex: index of its render section, INDEX_NONE if none
+    TArray<int32>              SectionMaterialIndex;  // per render section: the mesh material slot
 };
 
 struct FRGLSkeletalLODReadiness
