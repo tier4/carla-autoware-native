@@ -38,13 +38,22 @@ too).
 
 ## How it is applied
 
-- RGL takes one intensity texture per entity. A mesh whose sections use different materials gets one combined
-  texture: the textures of its sections side by side, section k in u = [k/N, (k+1)/N). UV0 is remapped into that
-  strip (a section with a constant texture samples the strip's centre; other sections are clamped to [0, 1)).
-  A section without an entry returns 0.
-- A static mesh with at least one mapped section is uploaded from its render LOD0 (positions, UV0, sections), read
-  from the CPU copy when present (for example with `-nullrhi`) and otherwise from the GPU buffers. If neither can be
-  read the mesh keeps the default intensity and the usual geometry. Meshes without mapped sections are not touched.
-- Skeletal meshes use the UV0 of the LOD they are uploaded with, when that LOD keeps a CPU copy of its UVs.
+- RGL takes one intensity texture per entity. An entity gets one combined texture: the textures of its mesh's
+  material slots side by side, slot k in u = [k/N, (k+1)/N) (N = number of slots). A slot without an entry returns 0.
+  The combined texture stays within 8192 x 8192 texels (strips are resampled when there are many slots).
+- The geometry is the one the scene uses anyway (for static meshes the collision triangle mesh first): reflectance
+  only adds the material slot of each triangle (the collision mesh's face material index, or the render section)
+  and a UV per corner; vertices shared by different slots are duplicated at the same position.
+- UV0 is read from render LOD0 only when one of the mesh's own mapped textures varies; it is matched to the collision
+  triangles by position (one batched readback when the render data has no CPU copy). Otherwise every triangle samples
+  its strip's centre, which is exact for constant textures. UVs outside [0, 1) are clamped into the strip.
+- The component's materials decide the texture, so material overrides and run-time material instances work
+  (a varying texture coming only from an override samples strip centres unless the mesh's own materials needed UVs).
+- Skeletal meshes use the UV0 of the LOD they are uploaded with (when that LOD keeps a CPU copy of its UVs), also on
+  the self-cutout path (`rgl_self_cutout_radius`): the kept part keeps the UVs of the vertices it was copied from.
+- Textures are shared by entities whose mesh, slot count and resolved texture paths are equal, and released when the
+  mesh leaves the scene's mesh cache. The texels of each texture asset are read once per process.
 - The textures need the RGL texture API (`rgl_texture_create`, `rgl_mesh_set_texture_coords`,
   `rgl_entity_set_intensity_texture`); with an older library the lidars keep the default intensity.
+- The intensity a lidar returns through `listen()` in Python is attenuated by `atmosphere_attenuation_rate`
+  (`exp(-rate * distance)`, as for every RGL lidar); packets sent with the UDP output carry the unattenuated value.

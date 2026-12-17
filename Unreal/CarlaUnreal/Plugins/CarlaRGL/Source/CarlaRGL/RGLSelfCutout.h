@@ -61,7 +61,8 @@ namespace RGLSelfCutout
     /// Compacted copy of the triangles of Mesh whose owner is WantedOwner, with their vertices and
     /// bone weights (restposes are shared and stay those of Mesh). Returns the triangle count.
     int32 ExtractPart(const FRGLSkeletalMeshData& Mesh, const TArray<int32>& Owner, int32 WantedOwner,
-                      TArray<rgl_vec3f>& OutVertices, TArray<rgl_vec3i>& OutIndices, TArray<rgl_bone_weights_t>& OutWeights);
+                      TArray<rgl_vec3f>& OutVertices, TArray<rgl_vec3i>& OutIndices, TArray<rgl_bone_weights_t>& OutWeights,
+                      TArray<int32>* OutSourceVertex = nullptr);   // optional: index in Mesh of each output vertex
 
     /// One cutout sensor as seen by one vehicle; the kept mesh is rebuilt when this changes.
     struct FSensorConfig

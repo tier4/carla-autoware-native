@@ -13,8 +13,7 @@
 #include "Misc/Paths.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
-#include "UObject/ObjectKey.h"
-#include "UObject/SoftObjectPath.h"
+#include "Templates/UniquePtr.h"
 #include <util/ue-header-guard-end.h>
 
 namespace
@@ -22,10 +21,11 @@ namespace
     struct FMappings
     {
         bool bLoaded = false;
-        TMap<FString, FSoftObjectPath> ByMaterial;             // material path -> texture
-        TMap<FString, FSoftObjectPath> ByMeshMaterial;         // mesh path + "|" + material path -> texture
-        TMap<FSoftObjectPath, TWeakObjectPtr<UTexture2D>> Loaded;
-        TMap<FObjectKey, RGLReflectance::FTexels> Texels;   // read once per texture
+        TMap<FString, FSoftObjectPath> ByMaterial;       // material path -> texture
+        TMap<FString, FSoftObjectPath> ByMeshMaterial;   // mesh path + "|" + material path -> texture
+        // Texels per texture path, read once. Stored behind a pointer so that adding entries never moves the texels
+        // a caller holds; keyed by path, so a texture collected and loaded again is not read twice.
+        TMap<FSoftObjectPath, TUniquePtr<RGLReflectance::FTexels>> Texels;
     };
 
     FMappings& Mappings()
@@ -82,24 +82,6 @@ namespace
         }
         return M;
     }
-
-    UTexture2D* LoadTexture(FMappings& M, const FSoftObjectPath& Path)
-    {
-        if (TWeakObjectPtr<UTexture2D>* Found = M.Loaded.Find(Path))
-        {
-            if (Found->IsValid())
-            {
-                return Found->Get();
-            }
-        }
-        UTexture2D* Texture = Cast<UTexture2D>(Path.TryLoad());
-        if (!Texture)
-        {
-            UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: texture %s not found"), *Path.ToString());
-        }
-        M.Loaded.Add(Path, Texture);
-        return Texture;
-    }
 }
 
 namespace RGLReflectance
@@ -117,7 +99,7 @@ int32 NumMappings()
     return M.ByMaterial.Num() + M.ByMeshMaterial.Num();
 }
 
-UTexture2D* FindTexture(const UObject* Mesh, const UMaterialInterface* Material)
+const FSoftObjectPath* FindTexturePath(const UObject* Mesh, const UMaterialInterface* Material)
 {
     FMappings& M = Mappings();
     const FString MeshPrefix = Mesh ? Mesh->GetPathName() + TEXT("|") : FString();
@@ -133,7 +115,7 @@ UTexture2D* FindTexture(const UObject* Mesh, const UMaterialInterface* Material)
         }
         if (Path)
         {
-            return LoadTexture(M, *Path);
+            return Path;
         }
         const UMaterialInstanceDynamic* Dynamic = Cast<UMaterialInstanceDynamic>(Current);
         Current = Dynamic ? Dynamic->Parent.Get() : nullptr;
@@ -178,7 +160,7 @@ bool ReadTexels(UTexture2D* Texture, FTexels& Out, FString& OutReason)
     }
     Out.Width = Gray.SizeX;
     Out.Height = Gray.SizeY;
-    Out.Data = TArray<uint8>(Gray.RawData.GetData(), Gray.SizeX * Gray.SizeY);
+    Out.Data = TArray<uint8>(Gray.RawData.GetData(), static_cast<int32>(int64(Gray.SizeX) * Gray.SizeY));
     Out.bConstant = true;
     for (int32 i = 1; i < Out.Data.Num(); ++i)
     {
@@ -191,11 +173,59 @@ bool ReadTexels(UTexture2D* Texture, FTexels& Out, FString& OutReason)
     return true;
 }
 
-void BuildCombined(const TArray<const FTexels*>& Sections, TArray<uint8>& OutTexels, int32& OutWidth, int32& OutHeight)
+const FTexels* GetTexels(const FSoftObjectPath& Path)
 {
-    const int32 N = FMath::Max(1, Sections.Num());
+    FMappings& M = Mappings();
+    if (const TUniquePtr<FTexels>* Found = M.Texels.Find(Path))
+    {
+        return (*Found)->Data.Num() ? Found->Get() : nullptr;
+    }
+    TUniquePtr<FTexels> T = MakeUnique<FTexels>();
+    FString Reason;
+    UTexture2D* Texture = Cast<UTexture2D>(Path.TryLoad());
+    if (!Texture)
+    {
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: texture %s not found"), *Path.ToString());
+    }
+    else if (!ReadTexels(Texture, *T, Reason))
+    {
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: %s"), *Reason);
+    }
+    const FTexels* Stored = M.Texels.Add(Path, MoveTemp(T)).Get();   // a failure is remembered too (empty texels)
+    return Stored->Data.Num() ? Stored : nullptr;
+}
+
+bool AnyMapped(const UObject* Mesh, const TArray<UMaterialInterface*>& SlotMaterials)
+{
+    for (const UMaterialInterface* Material : SlotMaterials)
+    {
+        if (FindTexturePath(Mesh, Material))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AnyVarying(const UObject* Mesh, const TArray<UMaterialInterface*>& SlotMaterials)
+{
+    for (const UMaterialInterface* Material : SlotMaterials)
+    {
+        const FSoftObjectPath* Path = FindTexturePath(Mesh, Material);
+        const FTexels* T = Path ? GetTexels(*Path) : nullptr;
+        if (T && !T->bConstant)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void BuildCombined(const TArray<const FTexels*>& Slots, TArray<uint8>& OutTexels, int32& OutWidth, int32& OutHeight)
+{
+    const int32 N = FMath::Max(1, Slots.Num());
     int32 W = 1, H = 1;
-    for (const FTexels* S : Sections)
+    for (const FTexels* S : Slots)
     {
         if (S && !S->bConstant)
         {
@@ -203,103 +233,79 @@ void BuildCombined(const TArray<const FTexels*>& Sections, TArray<uint8>& OutTex
             H = FMath::Max(H, S->Height);
         }
     }
+    // Keep the combined texture within MaxCombinedSize: narrower strips (nearest resampling) for many slots.
+    W = FMath::Clamp(W, 1, FMath::Max(1, MaxCombinedSize / N));
+    H = FMath::Clamp(H, 1, MaxCombinedSize);
     OutWidth = W * N;
     OutHeight = H;
     OutTexels.Reset();
-    OutTexels.SetNumZeroed(OutWidth * OutHeight);   // unmapped sections stay 0
-    for (int32 k = 0; k < Sections.Num(); ++k)
+    OutTexels.SetNumZeroed(static_cast<int32>(int64(OutWidth) * OutHeight));   // unmapped slots stay 0
+    for (int32 k = 0; k < Slots.Num(); ++k)
     {
-        const FTexels* S = Sections[k];
+        const FTexels* S = Slots[k];
         if (!S || S->Data.Num() == 0)
         {
-            continue;   // unmapped: 0
+            continue;
         }
         for (int32 y = 0; y < H; ++y)
         {
-            const int32 SY = S->bConstant ? 0 : FMath::Min(S->Height - 1, (y * S->Height) / H);
+            const int32 SY = S->bConstant ? 0 : static_cast<int32>(FMath::Min<int64>(S->Height - 1, (int64(y) * S->Height) / H));
             for (int32 x = 0; x < W; ++x)
             {
-                const int32 SX = S->bConstant ? 0 : FMath::Min(S->Width - 1, (x * S->Width) / W);
-                OutTexels[y * OutWidth + k * W + x] = S->Data[SY * S->Width + SX];
+                const int32 SX = S->bConstant ? 0 : static_cast<int32>(FMath::Min<int64>(S->Width - 1, (int64(x) * S->Width) / W));
+                OutTexels[int64(y) * OutWidth + int64(k) * W + x] = S->Data[int64(SY) * S->Width + SX];
             }
         }
     }
 }
 
-rgl_vec2f RemapUV(const FVector2f& UV, int32 Section, int32 NumSections, bool bConstant, bool& bOutClamped)
+rgl_vec2f RemapUV(const FVector2f& UV, int32 Slot, int32 NumSlots, bool& bOutClamped)
 {
-    const float N = static_cast<float>(FMath::Max(1, NumSections));
-    if (bConstant)
-    {
-        return rgl_vec2f{ { (Section + 0.5f) / N, 0.5f } };
-    }
+    const float N = static_cast<float>(FMath::Max(1, NumSlots));
     // Keep the coordinate inside the strip: [0, 1 - eps] so that the nearest texel never comes from the next strip.
     constexpr float MaxInside = 0.99999f;
     const float U = FMath::Clamp(UV.X, 0.0f, MaxInside);
     const float V = FMath::Clamp(UV.Y, 0.0f, MaxInside);
     bOutClamped = (U != UV.X) || (V != UV.Y);
-    return rgl_vec2f{ { (Section + U) / N, V } };
+    return rgl_vec2f{ { (Slot + U) / N, V } };
 }
 
-static const FTexels* CachedTexels(UTexture2D* Texture)
+rgl_vec2f StripCentre(int32 Slot, int32 NumSlots)
 {
-    if (!Texture)
-    {
-        return nullptr;
-    }
-    FMappings& M = Mappings();
-    const FObjectKey Key(Texture);
-    if (const FTexels* Found = M.Texels.Find(Key))
-    {
-        return Found->Data.Num() ? Found : nullptr;
-    }
-    FTexels T;
-    FString Reason;
-    if (!ReadTexels(Texture, T, Reason))
-    {
-        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: %s"), *Reason);
-    }
-    const FTexels& Stored = M.Texels.Add(Key, MoveTemp(T));
-    return Stored.Data.Num() ? &Stored : nullptr;
+    return rgl_vec2f{ { (Slot + 0.5f) / static_cast<float>(FMath::Max(1, NumSlots)), 0.5f } };
 }
 
-bool MakeLayout(const UObject* Mesh, const TArray<int32>& MaterialIndex, const TArray<UMaterialInterface*>& SectionMaterials,
-                FLayout& Out)
+bool EntityKey(const UObject* Mesh, const TArray<UMaterialInterface*>& SlotMaterials, FString& OutKey)
 {
-    Out = FLayout();
+    OutKey = FString::Printf(TEXT("%s|%d"), Mesh ? *Mesh->GetPathName() : TEXT(""), SlotMaterials.Num());
     bool bAny = false;
-    for (int32 k = 0; k < SectionMaterials.Num(); ++k)
+    for (const UMaterialInterface* Material : SlotMaterials)
     {
-        const FTexels* T = CachedTexels(FindTexture(Mesh, SectionMaterials[k]));
-        bAny |= (T != nullptr);
-        Out.MaterialIndex.Add(MaterialIndex.IsValidIndex(k) ? MaterialIndex[k] : k);
-        Out.bConstant.Add(!T || T->bConstant);
-    }
-    if (!bAny)
-    {
-        Out = FLayout();
+        const FSoftObjectPath* Path = FindTexturePath(Mesh, Material);
+        bAny |= (Path != nullptr);
+        OutKey += TEXT("|") + (Path ? Path->ToString() : FString());
     }
     return bAny;
 }
 
-bool MakeEntityTexels(const UObject* Mesh, const TArray<UMaterialInterface*>& SectionMaterials, TArray<uint8>& OutTexels,
-                      int32& OutWidth, int32& OutHeight, FString& OutKey)
+bool MakeEntityTexels(const UObject* Mesh, const TArray<UMaterialInterface*>& SlotMaterials, TArray<uint8>& OutTexels,
+                      int32& OutWidth, int32& OutHeight)
 {
-    TArray<const FTexels*> Sections;
-    OutKey = Mesh ? Mesh->GetPathName() : FString();
+    // Resolve every slot first (GetTexels keeps what it returns at stable addresses), then combine.
+    TArray<const FTexels*> Slots;
     bool bAny = false;
-    for (UMaterialInterface* Material : SectionMaterials)
+    for (const UMaterialInterface* Material : SlotMaterials)
     {
-        const FTexels* T = CachedTexels(FindTexture(Mesh, Material));
-        Sections.Add(T);
+        const FSoftObjectPath* Path = FindTexturePath(Mesh, Material);
+        const FTexels* T = Path ? GetTexels(*Path) : nullptr;
+        Slots.Add(T);
         bAny |= (T != nullptr);
-        OutKey += TEXT("|") + (Material ? Material->GetPathName() : FString());
     }
     if (!bAny)
     {
         return false;
     }
-    BuildCombined(Sections, OutTexels, OutWidth, OutHeight);
+    BuildCombined(Slots, OutTexels, OutWidth, OutHeight);
     return true;
 }
 

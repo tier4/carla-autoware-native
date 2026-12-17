@@ -168,8 +168,10 @@ bool SkinVertices(const FRGLSkeletalMeshData& Mesh, const TArray<rgl_mat3x4f>& W
 }
 
 int32 ExtractPart(const FRGLSkeletalMeshData& Mesh, const TArray<int32>& Owner, int32 WantedOwner,
-                  TArray<rgl_vec3f>& OutVertices, TArray<rgl_vec3i>& OutIndices, TArray<rgl_bone_weights_t>& OutWeights)
+                  TArray<rgl_vec3f>& OutVertices, TArray<rgl_vec3i>& OutIndices, TArray<rgl_bone_weights_t>& OutWeights,
+                  TArray<int32>* OutSourceVertex)
 {
+    if (OutSourceVertex) OutSourceVertex->Reset();
     OutVertices.Reset();
     OutIndices.Reset();
     OutWeights.Reset();
@@ -196,6 +198,7 @@ int32 ExtractPart(const FRGLSkeletalMeshData& Mesh, const TArray<int32>& Owner, 
                 R = OutVertices.Num();
                 OutVertices.Add(Mesh.Vertices[In.value[k]]);
                 OutWeights.Add(Mesh.Weights[In.value[k]]);
+                if (OutSourceVertex) OutSourceVertex->Add(In.value[k]);
             }
             Out.value[k] = R;
         }
