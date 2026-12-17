@@ -8,6 +8,7 @@
 #include "CarlaRGLModule.h"
 #include "RGLSkeletalMeshExtractor.h"
 #include "RGLDynLoader.h"
+#include "RGLReflectance.h"
 
 #include <cstdio>   // Shipping breadcrumbs: NO_LOGGING compiles UE_LOG out (precedent: RGLDynLoader.cpp)
 
@@ -25,6 +26,8 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Rendering/PositionVertexBuffer.h"
+#include "Rendering/StaticMeshVertexBuffer.h"
+#include "Materials/MaterialInterface.h"
 #include "StaticMeshResources.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/AggregateGeom.h"
@@ -570,6 +573,15 @@ FRGLSceneManager::~FRGLSceneManager()
         }
     }
     MeshCache.Empty();
+    for (auto& Pair : ReflectanceTextures)
+    {
+        if (Pair.Value)
+        {
+            rgl_texture_destroy(Pair.Value);
+        }
+    }
+    ReflectanceTextures.Empty();
+    ReflectanceKeysByMesh.Empty();
     MeshRefCounts.Empty();
     IdleMeshLru.Empty();
     PendingCreates.Empty();
@@ -1540,6 +1552,437 @@ static bool ExtractFromGPUBuffer(UStaticMesh* StaticMesh,
     return true;
 }
 
+// ============================================================================
+// Lidar reflectance textures (RGLReflectance.h)
+// ============================================================================
+
+enum class EMeshSource : uint8 { None, Chaos, Render, Gpu, Convex };
+
+/// Copy RHI buffers to the CPU in one render command (game thread; one flush before and one after).
+static bool ReadBackBuffers(const TArray<const FBufferRHIRef*>& Buffers, TArray<TArray<uint8>>& Out)
+{
+    Out.SetNum(Buffers.Num());
+    for (const FBufferRHIRef* B : Buffers)
+    {
+        if (!B || !B->IsValid() || (*B)->GetSize() == 0)
+        {
+            return false;
+        }
+    }
+    bool bRead = true;
+    FlushRenderingCommands();
+    ENQUEUE_RENDER_COMMAND(RGLReflectanceReadBack)([&](FRHICommandListImmediate& RHICmdList)
+    {
+        for (int32 i = 0; i < Buffers.Num(); ++i)
+        {
+            const FBufferRHIRef& Buffer = *Buffers[i];
+            const uint32 Size = Buffer->GetSize();
+            const void* Data = RHICmdList.LockBuffer(Buffer, 0, Size, RLM_ReadOnly);
+            if (!Data)
+            {
+                bRead = false;
+                continue;
+            }
+            Out[i].SetNumUninitialized(Size);
+            FMemory::Memcpy(Out[i].GetData(), Data, Size);
+            RHICmdList.UnlockBuffer(Buffer);
+        }
+    });
+    FlushRenderingCommands();
+    return bRead;
+}
+
+/// Render LOD0 of a static mesh: positions (cm, component space), triangle indices and UV0. The CPU copies when they
+/// are there (kept by bAllowCPUAccess, or never taken by the RHI as with -nullrhi), otherwise one GPU readback.
+static bool ReadRenderLOD0(UStaticMesh* StaticMesh, TArray<FVector3f>& OutPositions, TArray<uint32>& OutIndices,
+                           TArray<FVector2f>& OutUV0, FString& OutReason)
+{
+    const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData();
+    if (!RenderData || RenderData->LODResources.Num() == 0)
+    {
+        OutReason = TEXT("no render data");
+        return false;
+    }
+    const FStaticMeshLODResources& LOD = RenderData->LODResources[0];
+    const FPositionVertexBuffer& VB = LOD.VertexBuffers.PositionVertexBuffer;
+    const FStaticMeshVertexBuffer& SVB = LOD.VertexBuffers.StaticMeshVertexBuffer;
+    const uint32 NumVertices = VB.GetNumVertices();
+    if (NumVertices == 0 || SVB.GetNumVertices() != NumVertices || SVB.GetNumTexCoords() == 0)
+    {
+        OutReason = TEXT("no vertices or no UV channel in LOD0");
+        return false;
+    }
+    OutPositions.SetNumUninitialized(NumVertices);
+    OutUV0.SetNumUninitialized(NumVertices);
+    if (VB.GetVertexData() != nullptr && SVB.GetTexCoordData() != nullptr && LOD.IndexBuffer.GetArrayView().Num() > 0)
+    {
+        for (uint32 i = 0; i < NumVertices; ++i)
+        {
+            OutPositions[i] = VB.VertexPosition(i);
+            OutUV0[i] = SVB.GetVertexUV(i, 0);
+        }
+        const FIndexArrayView View = LOD.IndexBuffer.GetArrayView();
+        OutIndices.SetNumUninitialized(View.Num());
+        for (int32 i = 0; i < View.Num(); ++i)
+        {
+            OutIndices[i] = View[i];
+        }
+        return true;
+    }
+    TArray<TArray<uint8>> Bytes;
+    if (!ReadBackBuffers({ &VB.VertexBufferRHI, &SVB.TexCoordVertexBuffer.VertexBufferRHI, &LOD.IndexBuffer.IndexBufferRHI }, Bytes))
+    {
+        OutReason = TEXT("render buffer readback failed");
+        return false;
+    }
+    const bool bFull = SVB.GetUseFullPrecisionUVs();
+    const uint32 UVStride = SVB.GetNumTexCoords() * (bFull ? sizeof(FVector2f) : sizeof(FVector2DHalf));
+    if (Bytes[0].Num() < int64(NumVertices) * int64(sizeof(FVector3f)) || Bytes[1].Num() < int64(NumVertices) * UVStride)
+    {
+        OutReason = TEXT("render buffers smaller than expected");
+        return false;
+    }
+    const uint32 Stride = Bytes[0].Num() / NumVertices;
+    for (uint32 i = 0; i < NumVertices; ++i)
+    {
+        FMemory::Memcpy(&OutPositions[i], Bytes[0].GetData() + int64(i) * Stride, sizeof(FVector3f));
+        const uint8* Element = Bytes[1].GetData() + int64(i) * UVStride;   // UV0 is the first of the vertex's UVs
+        if (bFull)
+        {
+            FMemory::Memcpy(&OutUV0[i], Element, sizeof(FVector2f));
+        }
+        else
+        {
+            FVector2DHalf Half;
+            FMemory::Memcpy(&Half, Element, sizeof(FVector2DHalf));
+            OutUV0[i] = FVector2f(Half);
+        }
+    }
+    const bool b32 = LOD.IndexBuffer.Is32Bit();
+    const int32 NumIndices = Bytes[2].Num() / (b32 ? 4 : 2);
+    OutIndices.SetNumUninitialized(NumIndices);
+    for (int32 i = 0; i < NumIndices; ++i)
+    {
+        OutIndices[i] = b32 ? reinterpret_cast<const uint32*>(Bytes[2].GetData())[i] : reinterpret_cast<const uint16*>(Bytes[2].GetData())[i];
+    }
+    return true;
+}
+
+/// Material slot of every triangle ExtractFromChaosTriMeshes emits, in the same order (the trimesh face material
+/// index is the render section's material slot when the collision is cooked from the render mesh).
+static bool ChaosFaceSlots(UStaticMesh* StaticMesh, TArray<int32>& OutSlots)
+{
+    UBodySetup* BodySetup = StaticMesh->GetBodySetup();
+    if (!BodySetup)
+    {
+        return false;
+    }
+    for (const auto& TriMeshPtr : BodySetup->ChaosTriMeshes)
+    {
+        if (!TriMeshPtr.IsValid())
+        {
+            continue;
+        }
+        const Chaos::FTriangleMeshImplicitObject& TriMesh = *TriMeshPtr;
+        const int32 NumVerts = static_cast<int32>(TriMesh.Particles().Size());
+        const int32 NumTris = TriMesh.Elements().GetNumTriangles();
+        if (NumVerts == 0 || NumTris == 0)
+        {
+            continue;
+        }
+        for (int32 i = 0; i < NumTris; ++i)
+        {
+            OutSlots.Add(static_cast<int32>(TriMesh.GetMaterialIndex(static_cast<uint32>(i))));
+        }
+    }
+    return OutSlots.Num() > 0;
+}
+
+/// Material slot of every triangle of render LOD0 (index-buffer order, as ExtractFromRenderData / GPUBuffer emit).
+static bool RenderFaceSlots(UStaticMesh* StaticMesh, int32 NumTriangles, TArray<int32>& OutSlots)
+{
+    const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData();
+    if (!RenderData || RenderData->LODResources.Num() == 0)
+    {
+        return false;
+    }
+    OutSlots.Init(INDEX_NONE, NumTriangles);
+    for (const FStaticMeshSection& Section : RenderData->LODResources[0].Sections)
+    {
+        const int32 First = static_cast<int32>(Section.FirstIndex / 3);
+        for (int32 t = First; t < First + static_cast<int32>(Section.NumTriangles) && t < NumTriangles; ++t)
+        {
+            OutSlots[t] = Section.MaterialIndex;
+        }
+    }
+    return true;
+}
+
+namespace
+{
+    // Corner of a triangle as quantised position (0.05 cm), for matching collision triangles to render triangles.
+    struct FPosKey
+    {
+        int64 X, Y, Z;
+        bool operator<(const FPosKey& O) const { return X != O.X ? X < O.X : (Y != O.Y ? Y < O.Y : Z < O.Z); }
+        bool operator==(const FPosKey& O) const { return X == O.X && Y == O.Y && Z == O.Z; }
+    };
+    FPosKey QuantiseCm(const FVector3f& Cm)
+    {
+        return { FMath::RoundToInt64(Cm.X * 20.0), FMath::RoundToInt64(Cm.Y * 20.0), FMath::RoundToInt64(Cm.Z * 20.0) };
+    }
+    struct FTriKey
+    {
+        FPosKey P[3];
+        bool operator==(const FTriKey& O) const { return P[0] == O.P[0] && P[1] == O.P[1] && P[2] == O.P[2]; }
+        friend uint32 GetTypeHash(const FTriKey& K)
+        {
+            uint32 H = 0;
+            for (const FPosKey& P : K.P) { H = HashCombine(H, HashCombine(GetTypeHash(P.X), HashCombine(GetTypeHash(P.Y), GetTypeHash(P.Z)))); }
+            return H;
+        }
+    };
+    FTriKey MakeTriKey(FPosKey A, FPosKey B, FPosKey C)
+    {
+        FPosKey P[3] = { A, B, C };
+        if (P[1] < P[0]) Swap(P[0], P[1]);
+        if (P[2] < P[1]) Swap(P[1], P[2]);
+        if (P[1] < P[0]) Swap(P[0], P[1]);
+        return { { P[0], P[1], P[2] } };
+    }
+    struct FCornerKey
+    {
+        int32 Vertex; int32 Slot; uint32 U; uint32 V;
+        bool operator==(const FCornerKey& O) const { return Vertex == O.Vertex && Slot == O.Slot && U == O.U && V == O.V; }
+        friend uint32 GetTypeHash(const FCornerKey& K) { return HashCombine(HashCombine(GetTypeHash(K.Vertex), GetTypeHash(K.Slot)), HashCombine(GetTypeHash(K.U), GetTypeHash(K.V))); }
+    };
+}
+
+/// Lidar reflectance on the triangles the extraction chose (the geometry does not change): every triangle gets the
+/// material slot of its face, and every corner a UV in that slot's strip. Vertices shared by triangles of different
+/// slots (or different UVs) are duplicated at the same position. Real UV0 is used when one of the mesh's own mapped
+/// textures varies (and render LOD0 can be read: matched to the collision triangles by position); otherwise the
+/// strip centres. Leaves OutUVs empty when not applicable.
+static RGLReflectance::FLayout PrepareReflectance(UStaticMesh* StaticMesh, EMeshSource Source, TArray<rgl_vec3f>& Vertices,
+                                                  TArray<rgl_vec3i>& Indices, TArray<rgl_vec2f>& OutUVs)
+{
+    RGLReflectance::FLayout Layout;
+    OutUVs.Reset();
+    if (!RGLDynLoader::IsTextureApiAvailable() || !RGLReflectance::HasMappings())
+    {
+        return Layout;
+    }
+    const int32 NumSlots = StaticMesh->GetStaticMaterials().Num();
+    if (NumSlots <= 0)
+    {
+        return Layout;
+    }
+    TArray<int32> Slots;
+    const bool bSlots = (Source == EMeshSource::Chaos) ? ChaosFaceSlots(StaticMesh, Slots)
+                      : (Source == EMeshSource::Render || Source == EMeshSource::Gpu) ? RenderFaceSlots(StaticMesh, Indices.Num(), Slots)
+                      : false;
+    if (!bSlots || Slots.Num() != Indices.Num())
+    {
+        return Layout;   // e.g. convex hulls: no faces to tell apart, the mesh keeps the default intensity
+    }
+    TArray<UMaterialInterface*> Materials;
+    for (int32 s = 0; s < NumSlots; ++s)
+    {
+        Materials.Add(StaticMesh->GetMaterial(s));
+    }
+
+    // Real UVs only when a varying texture needs them.
+    TArray<FVector3f> RPos;
+    TArray<uint32> RIdx;
+    TArray<FVector2f> RUV;
+    FString Reason;
+    const bool bRealUV = RGLReflectance::AnyVarying(StaticMesh, Materials) && ReadRenderLOD0(StaticMesh, RPos, RIdx, RUV, Reason);
+    TMap<FTriKey, int32> RenderTris;
+    if (bRealUV && Source == EMeshSource::Chaos)
+    {
+        for (int32 t = 0; t + 2 < RIdx.Num(); t += 3)
+        {
+            if (RIdx[t] < uint32(RPos.Num()) && RIdx[t + 1] < uint32(RPos.Num()) && RIdx[t + 2] < uint32(RPos.Num()))
+            {
+                RenderTris.Add(MakeTriKey(QuantiseCm(RPos[RIdx[t]]), QuantiseCm(RPos[RIdx[t + 1]]), QuantiseCm(RPos[RIdx[t + 2]])), t);
+            }
+        }
+    }
+
+    TArray<rgl_vec3f> NewVertices;
+    TArray<rgl_vec3i> NewIndices;
+    TMap<FCornerKey, int32> Corners;
+    NewIndices.Reserve(Indices.Num());
+    int32 Unmatched = 0, Clamped = 0;
+    for (int32 t = 0; t < Indices.Num(); ++t)
+    {
+        const int32 Slot = FMath::Clamp(Slots[t], 0, NumSlots - 1);
+        FVector2f CornerUV[3] = { FVector2f::ZeroVector, FVector2f::ZeroVector, FVector2f::ZeroVector };
+        bool bHaveUV = false;
+        if (bRealUV && (Source == EMeshSource::Render || Source == EMeshSource::Gpu))
+        {
+            bHaveUV = true;
+            for (int32 c = 0; c < 3; ++c)
+            {
+                const int32 V = Indices[t].value[c];
+                bHaveUV &= RUV.IsValidIndex(V);
+                CornerUV[c] = RUV.IsValidIndex(V) ? RUV[V] : FVector2f::ZeroVector;
+            }
+        }
+        else if (bRealUV)
+        {
+            FPosKey K[3];
+            for (int32 c = 0; c < 3; ++c)
+            {
+                const rgl_vec3f& P = Vertices[Indices[t].value[c]];
+                K[c] = QuantiseCm(FVector3f(P.value[0], P.value[1], P.value[2]) / RGLCoord::UE_TO_RGL);
+            }
+            if (const int32* R = RenderTris.Find(MakeTriKey(K[0], K[1], K[2])))
+            {
+                bHaveUV = true;
+                for (int32 c = 0; c < 3; ++c)
+                {
+                    for (int32 r = 0; r < 3; ++r)
+                    {
+                        if (QuantiseCm(RPos[RIdx[*R + r]]) == K[c])
+                        {
+                            CornerUV[c] = RUV[RIdx[*R + r]];
+                        }
+                    }
+                }
+            }
+            else
+            {
+                ++Unmatched;
+            }
+        }
+        rgl_vec3i Tri;
+        for (int32 c = 0; c < 3; ++c)
+        {
+            bool bClamped = false;
+            const rgl_vec2f UV = bHaveUV ? RGLReflectance::RemapUV(CornerUV[c], Slot, NumSlots, bClamped)
+                                         : RGLReflectance::StripCentre(Slot, NumSlots);
+            Clamped += bClamped ? 1 : 0;
+            const FCornerKey Key{ Indices[t].value[c], Slot, *reinterpret_cast<const uint32*>(&UV.value[0]), *reinterpret_cast<const uint32*>(&UV.value[1]) };
+            int32& Index = Corners.FindOrAdd(Key, INDEX_NONE);
+            if (Index == INDEX_NONE)
+            {
+                Index = NewVertices.Num();
+                NewVertices.Add(Vertices[Indices[t].value[c]]);
+                OutUVs.Add(UV);
+            }
+            Tri.value[c] = Index;
+        }
+        NewIndices.Add(Tri);
+    }
+    Vertices = MoveTemp(NewVertices);
+    Indices = MoveTemp(NewIndices);
+    Layout.NumSlots = NumSlots;
+    if (bRealUV || Unmatched || Clamped)
+    {
+        UE_LOG(LogCarlaRGL, Log, TEXT("RGL reflectance: %s %d slots, real UVs=%d, %d triangles without a render match, %d UVs clamped"),
+               *StaticMesh->GetPathName(), NumSlots, bRealUV ? 1 : 0, Unmatched, Clamped);
+    }
+    else if (RGLReflectance::AnyVarying(StaticMesh, Materials))
+    {
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: %s samples strip centres: %s"), *StaticMesh->GetPathName(), *Reason);
+    }
+    return Layout;
+}
+
+void FRGLSceneManager::ApplyReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const UObject* Mesh,
+                                        const RGLReflectance::FLayout& Layout)
+{
+    if (!Entity || !Layout.IsSet() || !Mesh)
+    {
+        return;
+    }
+    TArray<UMaterialInterface*> Materials;
+    for (int32 Slot = 0; Slot < Layout.NumSlots; ++Slot)
+    {
+        Materials.Add(Component ? Component->GetMaterial(Slot) : nullptr);
+    }
+    FString Key;
+    if (!RGLReflectance::EntityKey(Mesh, Materials, Key))
+    {
+        return;   // no slot of this entity is mapped: default intensity
+    }
+    rgl_texture_t* Texture = ReflectanceTextures.Find(Key);
+    if (!Texture)
+    {
+        TArray<uint8> Texels;
+        int32 Width = 0, Height = 0;
+        rgl_texture_t Created = nullptr;
+        if (RGLReflectance::MakeEntityTexels(Mesh, Materials, Texels, Width, Height) &&
+            RGL_PROBED("rgl_texture_create", rgl_texture_create(&Created, Texels.GetData(), Width, Height)) != RGL_SUCCESS)
+        {
+            UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: rgl_texture_create failed for %s"), *Key);
+            Created = nullptr;
+        }
+        Texture = &ReflectanceTextures.Add(Key, Created);   // nullptr remembered too: the textures cannot be read
+        ReflectanceKeysByMesh.FindOrAdd(FObjectKey(Mesh)).Add(Key);
+    }
+    if (*Texture)
+    {
+        RGL_CHECK(RGL_PROBED("rgl_entity_set_intensity_texture", rgl_entity_set_intensity_texture(Entity, *Texture)));
+    }
+}
+
+void FRGLSceneManager::ApplyStaticReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const FObjectKey& MeshKey,
+                                              const UObject* Mesh)
+{
+    if (const FCachedMesh* Cached = MeshCache.Find(MeshKey))
+    {
+        ApplyReflectance(Entity, Component, Mesh, Cached->Reflectance);
+    }
+}
+
+void FRGLSceneManager::ReleaseReflectance(const FObjectKey& MeshKey)
+{
+    TArray<FString> Keys;
+    if (!ReflectanceKeysByMesh.RemoveAndCopyValue(MeshKey, Keys))
+    {
+        return;
+    }
+    for (const FString& Key : Keys)
+    {
+        rgl_texture_t Texture = nullptr;
+        if (ReflectanceTextures.RemoveAndCopyValue(Key, Texture) && Texture)
+        {
+            RglDestroyChecked(RGL_PROBED("rgl_texture_destroy", rgl_texture_destroy(Texture)), TEXT("rgl_texture_destroy"));
+        }
+    }
+}
+
+RGLReflectance::FLayout FRGLSceneManager::SkeletalReflectanceUVs(const USkeletalMesh* Mesh, const FRGLSkeletalMeshData& Data,
+                                                                 TArray<rgl_vec2f>& OutUVs)
+{
+    RGLReflectance::FLayout Layout;
+    OutUVs.Reset();
+    const int32 NumSlots = Mesh ? Mesh->GetMaterials().Num() : 0;
+    if (!RGLDynLoader::IsTextureApiAvailable() || !RGLReflectance::HasMappings() || NumSlots <= 0 ||
+        Data.VertexSection.Num() != Data.Vertices.Num())
+    {
+        return Layout;
+    }
+    const bool bUV = Data.UV0.Num() == Data.Vertices.Num();
+    OutUVs.SetNumUninitialized(Data.Vertices.Num());
+    for (int32 v = 0; v < Data.Vertices.Num(); ++v)
+    {
+        const int32 Section = Data.VertexSection[v];
+        if (!Data.SectionMaterialIndex.IsValidIndex(Section))
+        {
+            OutUVs[v] = rgl_vec2f{ { 0.0f, 0.0f } };   // a vertex of no enabled section: never hit
+            continue;
+        }
+        const int32 Slot = FMath::Clamp(Data.SectionMaterialIndex[Section], 0, NumSlots - 1);
+        bool bClamped = false;
+        OutUVs[v] = bUV ? RGLReflectance::RemapUV(Data.UV0[v], Slot, NumSlots, bClamped) : RGLReflectance::StripCentre(Slot, NumSlots);
+    }
+    Layout.NumSlots = NumSlots;
+    return Layout;
+}
+
 rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
 {
     if (!StaticMesh)
@@ -1570,26 +2013,31 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
     // Note: AWSIM uses render meshes or direct collision trimeshes, never convex hulls.
     // ConvexElems lose concave features (e.g., spiral towers become simple polyhedra).
     // GPU readback preserves full visual fidelity, so it is preferred over ConvexElems.
+    EMeshSource Source = EMeshSource::None;
     if (ExtractFromChaosTriMeshes(StaticMesh, Vertices, Indices))
     {
+        Source = EMeshSource::Chaos;
 #if !UE_BUILD_SHIPPING
         ++GRGLExtractChaos;
 #endif
     }
     else if (ExtractFromRenderData(StaticMesh, Vertices, Indices))
     {
+        Source = EMeshSource::Render;
 #if !UE_BUILD_SHIPPING
         ++GRGLExtractRender;
 #endif
     }
     else if (ExtractFromGPUBuffer(StaticMesh, Vertices, Indices))
     {
+        Source = EMeshSource::Gpu;
 #if !UE_BUILD_SHIPPING
         ++GRGLExtractGPU;
 #endif
     }
     else if (ExtractFromChaosConvexOrBox(StaticMesh, Vertices, Indices))
     {
+        Source = EMeshSource::Convex;
 #if !UE_BUILD_SHIPPING
         ++GRGLExtractChaos;  // Still count as Chaos path
 #endif
@@ -1641,6 +2089,10 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
     GRGLTotalTriangles += Indices.Num();
 #endif
 
+    // Lidar reflectance: slot per triangle and UVs on the same triangles (the geometry does not change).
+    TArray<rgl_vec2f> ReflectanceUVs;
+    const RGLReflectance::FLayout ReflectanceLayout = PrepareReflectance(StaticMesh, Source, Vertices, Indices, ReflectanceUVs);
+
     // Upload to RGL
     rgl_mesh_t RGLMesh = nullptr;
     rgl_status_t Status = RGL_PROBED("rgl_mesh_create", rgl_mesh_create(
@@ -1663,9 +2115,17 @@ rgl_mesh_t FRGLSceneManager::UploadMesh(UStaticMesh* StaticMesh)
         return nullptr;
     }
 
+    if (ReflectanceLayout.IsSet() &&
+        RGL_PROBED("rgl_mesh_set_texture_coords", rgl_mesh_set_texture_coords(RGLMesh, ReflectanceUVs.GetData(), ReflectanceUVs.Num())) != RGL_SUCCESS)
+    {
+        UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: rgl_mesh_set_texture_coords failed for %s"), *StaticMesh->GetPathName());
+    }
+
     // Cache the mesh
     const FObjectKey MeshKey(StaticMesh);
-    MeshCache.Add(MeshKey).Mesh = RGLMesh;
+    FCachedMesh& NewCached = MeshCache.Add(MeshKey);
+    NewCached.Mesh = RGLMesh;
+    NewCached.Reflectance = ReflectanceUVs.Num() == Vertices.Num() ? ReflectanceLayout : RGLReflectance::FLayout();
     FailedMeshRetrySync.Remove(MeshKey);
 #if !UE_BUILD_SHIPPING
     ++MeshUploads_ForTest;
@@ -1714,6 +2174,7 @@ void FRGLSceneManager::DestroyIdleMeshAt(int32 LruIndex)
             RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Cached->Mesh)), TEXT("rgl_mesh_destroy"));
         }
         MeshCache.Remove(Key);
+        ReleaseReflectance(Key);
     }
     ++IdleDestroyedSinceLog;
 }
@@ -1798,6 +2259,7 @@ void FRGLSceneManager::ReleaseMeshReference(const FObjectKey& MeshKey, int32 Cou
         RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(Cached->Mesh));
     }
     MeshCache.Remove(MeshKey);
+    ReleaseReflectance(MeshKey);
 }
 
 // ============================================================================
@@ -2096,6 +2558,7 @@ bool FRGLSceneManager::RegisterComponent(UStaticMeshComponent* Component)
     const FTransform WorldTransform = Component->GetComponentTransform();
     rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(WorldTransform);
     RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+    ApplyStaticReflectance(Entity, Component, MeshKey, StaticMesh);
 
 #if !UE_BUILD_SHIPPING
     // [DEBUG] Log first 3 entities' positions
@@ -2229,6 +2692,7 @@ bool FRGLSceneManager::RegisterISMComponent(UInstancedStaticMeshComponent* Compo
 
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(ChosenTransforms[k]);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+        ApplyStaticReflectance(Entity, Component, MeshKey, StaticMesh);
 
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(Chosen[k]);
@@ -2878,6 +3342,7 @@ bool FRGLSceneManager::ReevaluateIsmGroup(UInstancedStaticMeshComponent* Compone
         }
         rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
         RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+        ApplyStaticReflectance(Entity, Component, Group.MeshKey, Component->GetStaticMesh());
         Group.Entities.Add(Entity);
         Group.InstanceIndices.Add(i);
         Group.InstanceWorldTransforms.Add(InstanceTransform);
@@ -3676,6 +4141,7 @@ bool FRGLSceneManager::WpAddInstance(UInstancedStaticMeshComponent* Comp, int32 
     }
     rgl_mat3x4f RGLTransform = RGLCoord::ToRGL(InstanceTransform);
     RGL_CHECK(RGL_PROBED("rgl_entity_set_transform", rgl_entity_set_transform(Entity, &RGLTransform)));
+    ApplyStaticReflectance(Entity, Comp, MeshKey, Mesh);
     if (!Group)
     {
         FISMCEntityGroup NewGroup;
@@ -4133,6 +4599,22 @@ rgl_mesh_t FRGLSceneManager::GetOrUploadSkeletalMesh(USkeletalMesh* Mesh, int32&
     if (RGL_PROBED("rgl_mesh_create", rgl_mesh_create(&M, Data.Vertices.GetData(), Data.Vertices.Num(), Data.Indices.GetData(), Data.Indices.Num())) != RGL_SUCCESS || !M) { OutReason = TEXT("rgl_mesh_create failed"); return nullptr; }
     if (rgl_mesh_set_bone_weights(M, Data.Weights.GetData(), Data.Weights.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_bone_weights failed"); return nullptr; }
     if (rgl_mesh_set_restposes(M, Data.RestposesInv.GetData(), Data.RestposesInv.Num()) != RGL_SUCCESS) { RglDestroyChecked(rgl_mesh_destroy(M), TEXT("rgl_mesh_destroy")); OutReason = TEXT("rgl_mesh_set_restposes failed"); return nullptr; }
+    {
+        // Lidar reflectance: UV0 of each vertex in the strip of its material slot (RGLReflectance.h).
+        TArray<rgl_vec2f> UVs;
+        const RGLReflectance::FLayout Layout = SkeletalReflectanceUVs(Mesh, Data, UVs);
+        if (Layout.IsSet())
+        {
+            if (RGL_PROBED("rgl_mesh_set_texture_coords", rgl_mesh_set_texture_coords(M, UVs.GetData(), UVs.Num())) == RGL_SUCCESS)
+            {
+                SkeletalReflectance.Add(Key, Layout);
+            }
+            else
+            {
+                UE_LOG(LogCarlaRGL, Warning, TEXT("RGL reflectance: rgl_mesh_set_texture_coords failed for %s"), *Mesh->GetPathName());
+            }
+        }
+    }
     SkeletalMeshCache.Add(Key, M);
     UE_LOG(LogCarlaRGL, Log, TEXT("RGLSceneManager[skeletal] uploaded %s LOD=%d verts=%d tris=%d rawBones=%d"), *Mesh->GetName(), Data.LODIndex, Data.Vertices.Num(), Data.Indices.Num(), Data.RawBoneNum);
     // Shipping has NO_LOGGING, so the line above vanishes there. One stderr breadcrumb per process
@@ -4152,7 +4634,7 @@ void FRGLSceneManager::ReleaseSkeletalMeshReference(const FSkeletalMeshKey& Key)
     int32* Count = SkeletalMeshRefCounts.Find(Key); if (!Count) return;
     if (--(*Count) <= 0)
     {
-        if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key)) { if (*M) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(*M)), TEXT("rgl_mesh_destroy")); SkeletalMeshCache.Remove(Key); }
+        if (rgl_mesh_t* M = SkeletalMeshCache.Find(Key)) { if (*M) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(*M)), TEXT("rgl_mesh_destroy")); SkeletalMeshCache.Remove(Key); SkeletalReflectance.Remove(Key); ReleaseReflectance(FObjectKey(Key.Mesh)); }
         SkeletalMeshRefCounts.Remove(Key);
     }
 }
@@ -4226,7 +4708,7 @@ void FRGLSceneManager::TeardownSkeletal()
     TArray<USkeletalMeshComponent*> Keys; SkeletalEntityMap.GetKeys(Keys);
     for (USkeletalMeshComponent* K : Keys) UnregisterSkeletalComponent(K);
     for (auto& P : SkeletalMeshCache) if (P.Value) RglDestroyChecked(RGL_PROBED("rgl_mesh_destroy", rgl_mesh_destroy(P.Value)), TEXT("rgl_mesh_destroy"));
-    SkeletalMeshCache.Empty(); SkeletalMeshRefCounts.Empty();
+    SkeletalMeshCache.Empty(); SkeletalMeshRefCounts.Empty(); SkeletalReflectance.Empty();
     SkeletalSkipped.Empty(); SkeletalWarned.Empty();
 }
 
@@ -4277,6 +4759,10 @@ void FRGLSceneManager::UpdateSkeletalPoses()
             rgl_entity_t E = nullptr;
             if (rgl_entity_create(&E, Scene, *M) != RGL_SUCCESS || !E) { WarnSkeletalOnce(Comp, Info.SkeletalMesh, TEXT("rgl_entity_create failed; pending")); continue; }
             Info.Entity = E;   // identity transform; world-space poses follow. Never call rgl_entity_set_transform.
+            if (const RGLReflectance::FLayout* Layout = SkeletalReflectance.Find(FSkeletalMeshKey{ Info.SkeletalMesh, Info.LODIndex }))
+            {
+                ApplyReflectance(E, Comp, Info.SkeletalMesh, *Layout);
+            }
         }
         if (rgl_entity_set_pose_world(Info.Entity, Info.PoseScratch.GetData(), Info.RawBoneNum) != RGL_SUCCESS)
         {
@@ -4492,6 +4978,7 @@ bool FRGLSceneManager::UpdateCutoutEntity(USkeletalMeshComponent* Comp, FSkeleta
             return false;
         }
         Info.Entity = E;   // identity transform; world-space poses follow. Never call rgl_entity_set_transform.
+        ApplyReflectance(E, Comp, Info.SkeletalMesh, Info.CutoutReflectance);
     }
     if (rgl_entity_set_pose_world(Info.Entity, Info.PoseScratch.GetData(), Info.RawBoneNum) != RGL_SUCCESS)
     {
@@ -4546,8 +5033,16 @@ bool FRGLSceneManager::BuildCutoutMesh(USkeletalMeshComponent* Comp, FSkeletalEn
 
     // The kept mesh: the triangles near no cutout sensor, compacted to the vertices they use. It keeps
     // every restpose, so the component's full world pose drives it as on the shared path.
-    TArray<rgl_vec3f> KeptVertices; TArray<rgl_vec3i> KeptIndices; TArray<rgl_bone_weights_t> KeptWeights;
-    const int32 Kept = RGLSelfCutout::ExtractPart(*Src, Owners, RGLSelfCutout::OwnerRest, KeptVertices, KeptIndices, KeptWeights);
+    TArray<rgl_vec3f> KeptVertices; TArray<rgl_vec3i> KeptIndices; TArray<rgl_bone_weights_t> KeptWeights; TArray<int32> KeptSource;
+    const int32 Kept = RGLSelfCutout::ExtractPart(*Src, Owners, RGLSelfCutout::OwnerRest, KeptVertices, KeptIndices, KeptWeights, &KeptSource);
+    // Lidar reflectance: the kept vertices keep the UVs of the vertices they were copied from.
+    TArray<rgl_vec2f> SourceUVs, KeptUVs;
+    RGLReflectance::FLayout CutoutLayout = SkeletalReflectanceUVs(Info.SkeletalMesh, *Src, SourceUVs);
+    if (CutoutLayout.IsSet())
+    {
+        KeptUVs.SetNumUninitialized(KeptSource.Num());
+        for (int32 i = 0; i < KeptSource.Num(); ++i) KeptUVs[i] = SourceUVs[KeptSource[i]];
+    }
     rgl_mesh_t M = nullptr;
     if (Kept > 0)
     {
@@ -4555,6 +5050,11 @@ bool FRGLSceneManager::BuildCutoutMesh(USkeletalMeshComponent* Comp, FSkeletalEn
         if (!bOk) M = nullptr;
         bOk = bOk && rgl_mesh_set_bone_weights(M, KeptWeights.GetData(), KeptWeights.Num()) == RGL_SUCCESS;
         bOk = bOk && rgl_mesh_set_restposes(M, Src->RestposesInv.GetData(), Src->RestposesInv.Num()) == RGL_SUCCESS;
+        if (bOk && CutoutLayout.IsSet() &&
+            RGL_PROBED("rgl_mesh_set_texture_coords", rgl_mesh_set_texture_coords(M, KeptUVs.GetData(), KeptUVs.Num())) != RGL_SUCCESS)
+        {
+            CutoutLayout = RGLReflectance::FLayout();   // the kept mesh works without reflectance
+        }
         if (!bOk)
         {
             const char* Err = nullptr; rgl_get_last_error_string(&Err);
@@ -4566,6 +5066,7 @@ bool FRGLSceneManager::BuildCutoutMesh(USkeletalMeshComponent* Comp, FSkeletalEn
     }
 
     Info.CutoutMesh = M;
+    Info.CutoutReflectance = M ? CutoutLayout : RGLReflectance::FLayout();
     Info.CutoutKeptTriangles = Kept;
     Info.CutoutRemovedTriangles = RemovedTotal;
     Info.CutoutConfig = Config;

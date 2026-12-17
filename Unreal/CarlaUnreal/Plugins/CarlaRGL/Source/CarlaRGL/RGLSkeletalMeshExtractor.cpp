@@ -10,6 +10,8 @@
 #include "Rendering/SkinWeightVertexBuffer.h"
 #include "Rendering/MultiSizeIndexContainer.h"
 #include "Rendering/PositionVertexBuffer.h"
+#include "Rendering/StaticMeshVertexBuffer.h"
+#include "Engine/SkinnedAssetCommon.h"
 #include "Components/SkinnedMeshComponent.h"
 #include <util/ue-header-guard-end.h>
 
@@ -124,9 +126,26 @@ bool ExtractSkeletalMesh(const USkeletalMesh* Mesh, FRGLSkeletalMeshData& Out, F
     // holds MAX_TOTAL_INFLUENCES entries and so do the per-vertex stack arrays below. Truncating
     // is safe: ReduceInfluences keeps the 4 largest of what it is given and renormalises.
     const int32 MaxInf = FMath::Min<int32>(static_cast<int32>(SW->GetMaxBoneInfluences()), MAX_TOTAL_INFLUENCES);
-    for (const FSkelMeshRenderSection& S : LOD.RenderSections)
+    // UV0 and the material of each section, for reflectance textures (only when the LOD keeps a CPU copy of its UVs).
+    const FStaticMeshVertexBuffer& UVB = LOD.StaticVertexBuffers.StaticMeshVertexBuffer;
+    const bool bUV0 = UVB.GetTexCoordData() != nullptr && UVB.GetNumTexCoords() > 0 && UVB.GetNumVertices() == NumVerts;
+    const FSkeletalMeshLODInfo* LODInfo = Mesh->GetLODInfo(L);
+    if (bUV0)
     {
+        Out.UV0.SetNumUninitialized(NumVerts);
+        for (uint32 v = 0; v < NumVerts; ++v) Out.UV0[v] = UVB.GetVertexUV(v, 0);
+        Out.VertexSection.Init(INDEX_NONE, NumVerts);
+    }
+    for (int32 SectionIndex = 0; SectionIndex < LOD.RenderSections.Num(); ++SectionIndex)
+    {
+        const FSkelMeshRenderSection& S = LOD.RenderSections[SectionIndex];
+        const bool bMapped = LODInfo && LODInfo->LODMaterialMap.IsValidIndex(SectionIndex) && LODInfo->LODMaterialMap[SectionIndex] != INDEX_NONE;
+        Out.SectionMaterialIndex.Add(bMapped ? LODInfo->LODMaterialMap[SectionIndex] : S.MaterialIndex);
         if (S.bDisabled) continue;
+        if (bUV0)
+        {
+            for (uint32 v = S.BaseVertexIndex; v < S.BaseVertexIndex + S.NumVertices && v < NumVerts; ++v) Out.VertexSection[v] = SectionIndex;
+        }
         const uint32 VBegin = S.BaseVertexIndex, VEnd = S.BaseVertexIndex + S.NumVertices;
         for (uint32 t = 0; t < S.NumTriangles; ++t)
         {

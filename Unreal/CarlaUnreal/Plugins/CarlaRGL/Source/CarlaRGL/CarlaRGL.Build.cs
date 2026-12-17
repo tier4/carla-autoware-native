@@ -22,7 +22,9 @@ public class CarlaRGL : ModuleRules
             "RHI",
             "PhysicsCore",
             "Chaos",
-            "Carla"
+            "Carla",
+            "ImageCore",   // lidar reflectance textures: CPU copy of the texture (RGLReflectance.cpp)
+            "Json"         // lidar reflectance mapping files
         });
 
         // CarlaRGL plugin root (Plugins/CarlaRGL/)

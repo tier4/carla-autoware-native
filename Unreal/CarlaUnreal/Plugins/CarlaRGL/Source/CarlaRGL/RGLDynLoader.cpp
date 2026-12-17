@@ -204,6 +204,16 @@ static fn_rgl_mesh_set_restposes_t fn_rgl_mesh_set_restposes = nullptr;
 typedef rgl_status_t (*fn_rgl_entity_set_pose_world_t)(rgl_entity_t, const rgl_mat3x4f*, int32_t);
 static fn_rgl_entity_set_pose_world_t fn_rgl_entity_set_pose_world = nullptr;
 
+// 34-37. Intensity textures (core API; optional: the reflectance path turns off without them)
+typedef rgl_status_t (*fn_rgl_mesh_set_texture_coords_t)(rgl_mesh_t, const rgl_vec2f*, int32_t);
+static fn_rgl_mesh_set_texture_coords_t fn_rgl_mesh_set_texture_coords = nullptr;
+typedef rgl_status_t (*fn_rgl_texture_create_t)(rgl_texture_t*, const void*, int32_t, int32_t);
+static fn_rgl_texture_create_t fn_rgl_texture_create = nullptr;
+typedef rgl_status_t (*fn_rgl_texture_destroy_t)(rgl_texture_t);
+static fn_rgl_texture_destroy_t fn_rgl_texture_destroy = nullptr;
+typedef rgl_status_t (*fn_rgl_entity_set_intensity_texture_t)(rgl_entity_t, rgl_texture_t);
+static fn_rgl_entity_set_intensity_texture_t fn_rgl_entity_set_intensity_texture = nullptr;
+
 // ---------------------------------------------------------------------------
 // Wrapper function definitions
 // These provide the symbols the linker resolves to, replacing the .so linkage.
@@ -504,6 +514,35 @@ rgl_status_t rgl_entity_set_pose_world(rgl_entity_t entity, const rgl_mat3x4f* p
     return fn_rgl_entity_set_pose_world(entity, pose, bones_count);
 }
 
+// 34. rgl_mesh_set_texture_coords
+rgl_status_t rgl_mesh_set_texture_coords(rgl_mesh_t mesh, const rgl_vec2f* uvs, int32_t uv_count)
+{
+    if (!fn_rgl_mesh_set_texture_coords) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
+    return fn_rgl_mesh_set_texture_coords(mesh, uvs, uv_count);
+}
+// 35. rgl_texture_create
+rgl_status_t rgl_texture_create(rgl_texture_t* out_texture, const void* texels, int32_t width, int32_t height)
+{
+    if (!fn_rgl_texture_create) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
+    return fn_rgl_texture_create(out_texture, texels, width, height);
+}
+// 36. rgl_texture_destroy
+rgl_status_t rgl_texture_destroy(rgl_texture_t texture)
+{
+    if (!fn_rgl_texture_destroy) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
+    return fn_rgl_texture_destroy(texture);
+}
+// 37. rgl_entity_set_intensity_texture
+rgl_status_t rgl_entity_set_intensity_texture(rgl_entity_t entity, rgl_texture_t texture)
+{
+    if (!fn_rgl_entity_set_intensity_texture) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph
+    return fn_rgl_entity_set_intensity_texture(entity, texture);
+}
+
 // ---------------------------------------------------------------------------
 // RGLDynLoader implementation
 // ---------------------------------------------------------------------------
@@ -585,6 +624,11 @@ bool RGLDynLoader::Load(const char* LibPath)
     fn_rgl_node_points_udp_publish_set_time_offset = ResolveUdpTimeOffset(Handle);
     fn_rgl_node_points_udp_publish_get_sequence_range = ResolveUdpSequenceRange(Handle);
     fn_rgl_node_points_udp_publish_set_next_sequence = ResolveUdpNextSequence(Handle);
+    // Optional: intensity textures (lidar reflectance). Without them the lidars return the default intensity.
+    fn_rgl_mesh_set_texture_coords = (fn_rgl_mesh_set_texture_coords_t)dlsym(Handle, "rgl_mesh_set_texture_coords");
+    fn_rgl_texture_create = (fn_rgl_texture_create_t)dlsym(Handle, "rgl_texture_create");
+    fn_rgl_texture_destroy = (fn_rgl_texture_destroy_t)dlsym(Handle, "rgl_texture_destroy");
+    fn_rgl_entity_set_intensity_texture = (fn_rgl_entity_set_intensity_texture_t)dlsym(Handle, "rgl_entity_set_intensity_texture");
 
     if (!allResolved)
     {
@@ -642,6 +686,10 @@ void RGLDynLoader::Unload()
     fn_rgl_node_points_udp_publish_set_time_offset = nullptr;
     fn_rgl_node_points_udp_publish_get_sequence_range = nullptr;
     fn_rgl_node_points_udp_publish_set_next_sequence = nullptr;
+    fn_rgl_mesh_set_texture_coords = nullptr;
+    fn_rgl_texture_create = nullptr;
+    fn_rgl_texture_destroy = nullptr;
+    fn_rgl_entity_set_intensity_texture = nullptr;
 }
 
 bool RGLDynLoader::IsLoaded()
@@ -652,6 +700,11 @@ bool RGLDynLoader::IsLoaded()
 bool RGLDynLoader::IsSkeletalApiAvailable()
 {
     return fn_rgl_mesh_set_bone_weights && fn_rgl_mesh_set_restposes && fn_rgl_entity_set_pose_world;
+}
+
+bool RGLDynLoader::IsTextureApiAvailable()
+{
+    return fn_rgl_mesh_set_texture_coords && fn_rgl_texture_create && fn_rgl_texture_destroy && fn_rgl_entity_set_intensity_texture;
 }
 
 bool RGLDynLoader::IsUdpTimeOffsetAvailable()

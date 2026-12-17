@@ -47,6 +47,7 @@
 #include <util/ue-header-guard-end.h>
 
 #include "RGLSelfCutout.h"
+#include "RGLReflectance.h"
 
 // Forward declarations
 class UWorld;
@@ -618,6 +619,7 @@ private:
         int32                                  CutoutRemovedTriangles = 0;
         TSharedPtr<FRGLSkeletalMeshData>       CutoutSource;            // extracted once at registration
         TArray<RGLSelfCutout::FSensorConfig>   CutoutConfig;
+        RGLReflectance::FLayout                CutoutReflectance;       // set when CutoutMesh has reflectance UVs
     };
     struct FSkeletalMeshKey
     {
@@ -686,7 +688,26 @@ private:
     struct FCachedMesh
     {
         rgl_mesh_t Mesh = nullptr;
+        /// Set when the mesh was uploaded with reflectance UVs (RGLReflectance.h): its entities get an intensity texture.
+        RGLReflectance::FLayout Reflectance;
     };
+
+    // ---- Lidar reflectance textures (RGLReflectance.h) ----
+    /// Intensity textures by RGLReflectance::EntityKey (mesh, slot count, resolved texture paths), shared by the
+    /// entities of that mesh with the same textures.
+    TMap<FString, rgl_texture_t> ReflectanceTextures;
+    /// The texture keys made for each mesh (static or skeletal asset): released when the mesh leaves the cache.
+    TMap<FObjectKey, TArray<FString>> ReflectanceKeysByMesh;
+    /// Reflectance layouts of uploaded skeletal meshes (same key as SkeletalMeshCache).
+    TMap<FSkeletalMeshKey, RGLReflectance::FLayout> SkeletalReflectance;
+    /// Give Entity the intensity texture of its component's materials (no-op for an unset layout or no mapping).
+    void ApplyReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const UObject* Mesh, const RGLReflectance::FLayout& Layout);
+    /// ApplyReflectance for an entity of a cached static mesh.
+    void ApplyStaticReflectance(rgl_entity_t Entity, const UMeshComponent* Component, const FObjectKey& MeshKey, const UObject* Mesh);
+    /// Destroy the textures made for a mesh that left the cache (RGL frees them once their entities are gone).
+    void ReleaseReflectance(const FObjectKey& MeshKey);
+    /// UVs of a skeletal mesh's vertices for its reflectance layout (empty when not applicable).
+    static RGLReflectance::FLayout SkeletalReflectanceUVs(const USkeletalMesh* Mesh, const FRGLSkeletalMeshData& Data, TArray<rgl_vec2f>& OutUVs);
     TMap<FObjectKey, FCachedMesh> MeshCache;
 
     /// Retry failed assets after 16 syncs: transient streaming/upload failures can recover without
