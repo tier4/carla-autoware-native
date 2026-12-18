@@ -23,6 +23,8 @@
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include <util/ue-header-guard-end.h>
 
 #include <algorithm>
@@ -486,6 +488,26 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     FRGLSceneManager& SceneMgr = FRGLSceneManager::GetInstance(World);
     rgl_scene_t Scene = SceneMgr.GetScene();
 
+    // Configure intensity before allocating the rest of the graph. Older libraries
+    // remain compatible unless Direct was explicitly requested.
+    if (rgl_node_raytrace(&Session->RaytraceNode, Scene) != RGL_SUCCESS)
+    {
+        UE_LOG(LogTemp, Error, TEXT("RGL: failed to create raytrace node"));
+        delete Session;
+        return nullptr;
+    }
+    if (FParse::Param(FCommandLine::Get(), TEXT("RGLDirectIntensity")))
+    {
+        if (!RGLDynLoader::EnableDirectIntensity(Session->RaytraceNode))
+        {
+            UE_LOG(LogTemp, Error, TEXT("RGL: -RGLDirectIntensity requires a library supporting rgl_node_raytrace_configure_direct_intensity"));
+            rgl_graph_destroy(Session->RaytraceNode);
+            delete Session;
+            return nullptr;
+        }
+        UE_LOG(LogTemp, Display, TEXT("RGL: Direct intensity enabled"));
+    }
+
     // 1. UseRays node
     rgl_mat3x4f DummyRay = RGLCoord::Identity();
     RGL_CHECK_RETURN(rgl_node_rays_from_mat3x4f(&Session->UseRaysNode, &DummyRay, 1), nullptr);
@@ -504,8 +526,6 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     rgl_mat3x4f SensorTf = RGLCoord::Identity();
     RGL_CHECK_RETURN(rgl_node_rays_transform(&Session->RaysTransformNode, &SensorTf), nullptr);
 
-    // 3. Raytrace node
-    RGL_CHECK_RETURN(rgl_node_raytrace(&Session->RaytraceNode, Scene), nullptr);
     RGL_CHECK(rgl_node_raytrace_configure_non_hits(Session->RaytraceNode, 0.0f, MaxRangeM));
 
     // 4. Compact node

@@ -1,9 +1,21 @@
 # LiDAR reflectance textures
 
-RGL lidars return an intensity for every hit. Without a texture every hit returns the default intensity (0). With a
-reflectance texture, a hit returns the texture's value at the hit point, multiplied by RGL by the cosine of the
-incidence angle. The value is what a lidar driver receives as the reflectivity byte (for example the Hesai
-reflectivity of a UDP packet).
+By default RGL multiplies the texture value (or fallback intensity, normally zero) by the cosine
+of the incidence angle. Start the server with `-RGLDirectIntensity` to use those values directly
+for all RGL lidars. This can be useful when the texture encodes observed return values.
+A constant texture still produces a single intensity before downstream processing.
+
+Direct requires a build of libRobotecGPULidar.so exporting
+`rgl_node_raytrace_configure_direct_intensity`. Check with
+`nm -D libRobotecGPULidar.so | grep rgl_node_raytrace_configure_direct_intensity`.
+Older builds still work in the default mode. If Direct is requested but unavailable,
+RGL session creation fails with a diagnostic instead of silently using cosine weighting.
+A successful request logs `RGL: Direct intensity enabled`.
+
+This setting leaves CARLA's atmospheric attenuation on the Python stream and the
+UDP encoder's quantization in place. Set `atmosphere_attenuation_rate` to zero when
+comparing Python intensity to the value before UDP quantization.
+For multiple returns, changing intensity may also change the strongest return.
 
 ## Declaring textures
 

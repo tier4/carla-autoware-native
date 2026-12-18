@@ -2,6 +2,8 @@
 
 ### New features
 
+* Added the optional `-RGLDirectIntensity` server flag to use RGL intensity without cosine weighting.
+
 #### Unreal Engine 5.8
 
 * **CARLA now runs on Unreal Engine 5.8**, on CARLA's own fork of the engine. It brings World Partition streaming and Large World Coordinates for the large maps, Lumen global illumination and virtual shadow maps, hardware ray tracing, and the path tracer the ray-traced lens cameras render through.

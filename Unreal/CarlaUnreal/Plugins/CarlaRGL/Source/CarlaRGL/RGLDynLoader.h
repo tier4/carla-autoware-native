@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <functional>
 
+struct Node;
+
 // Dynamic loader for libRobotecGPULidar.so
 // Removes link-time dependency so the module can load even when the library is unavailable.
 namespace RGLDynLoader
@@ -25,6 +27,9 @@ namespace RGLDynLoader
     // rgl_texture_destroy, rgl_entity_set_intensity_texture) resolved. Core RGL API; lidar reflectance textures
     // (RGLReflectance.h) are applied only when true.
     bool IsTextureApiAvailable();
+
+    // Optional API. Return false if the loaded RGL lacks Direct mode or rejects it.
+    bool EnableDirectIntensity(Node* Raytrace);
 
     // True when the optional rgl_node_points_udp_publish_set_time_offset (per-capture
     // packet time offset of the UDP extension) resolved. Older libraries lack it.
