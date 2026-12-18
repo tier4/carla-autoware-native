@@ -702,6 +702,14 @@ bool RGLDynLoader::IsSkeletalApiAvailable()
     return fn_rgl_mesh_set_bone_weights && fn_rgl_mesh_set_restposes && fn_rgl_entity_set_pose_world;
 }
 
+bool RGLDynLoader::EnableDirectIntensity(Node* Raytrace)
+{
+    using FConfigure = rgl_status_t (*)(rgl_node_t, bool);
+    auto Configure = Handle ? reinterpret_cast<FConfigure>(
+        dlsym(Handle, "rgl_node_raytrace_configure_direct_intensity")) : nullptr;
+    return Configure && Configure(Raytrace, true) == RGL_SUCCESS;
+}
+
 bool RGLDynLoader::IsTextureApiAvailable()
 {
     return fn_rgl_mesh_set_texture_coords && fn_rgl_texture_create && fn_rgl_texture_destroy && fn_rgl_entity_set_intensity_texture;
