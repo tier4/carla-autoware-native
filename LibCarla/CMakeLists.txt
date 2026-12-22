@@ -146,6 +146,14 @@ file (
 
 
 
+# Keep Boost implementation headers out of the Unreal translation units.
+if (BUILD_CARLA_SERVER OR BUILD_LIBCARLA_TESTS)
+  add_library (carla-object-model OBJECT ${LIBCARLA_SOURCE_PATH}/carla/ros2/model/AutowareObjectModel.cpp)
+  target_include_directories (carla-object-model PRIVATE ${LIBCARLA_SOURCE_PATH})
+  target_link_libraries (carla-object-model PRIVATE Boost::json Boost::uuid)
+  set_target_properties (carla-object-model PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif ()
+
 if (BUILD_CARLA_SERVER)
 
   file (
@@ -270,7 +278,8 @@ if (BUILD_CARLA_SERVER)
   )
 
   target_link_libraries (
-    carla-server PUBLIC
+    carla-server PRIVATE carla-object-model Boost::json
+    PUBLIC
     Boost::asio
     Boost::geometry
     Boost::algorithm
@@ -639,6 +648,7 @@ if (BUILD_LIBCARLA_TESTS)
 
     target_link_libraries (
       libcarla_test_client PRIVATE
+      carla-object-model Boost::json
       carla-client
       GTest::gtest
       GTest::gtest_main

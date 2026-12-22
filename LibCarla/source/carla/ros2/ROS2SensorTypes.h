@@ -52,6 +52,7 @@ namespace ros2 {
     SceneCaptureCamera_RayTracedLensInstance,
     InertialMeasurementUnitHighPrecision,
     RGLLidar,
+    AutowareObjectsSensor,  // tier4
     SensorTypeCount
   };
 

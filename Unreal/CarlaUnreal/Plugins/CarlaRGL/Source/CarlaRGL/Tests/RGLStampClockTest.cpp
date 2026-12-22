@@ -900,6 +900,70 @@ bool FRespawnContinuesTheSequenceTest::RunTest(const FString& Parameters)
     TestTrue(*FString::Printf(TEXT("no fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str())), Fatal.empty());
     return true;
 }
+
+// Object hit counting on a session whose UDP capture is in flight: attaching the counting branch, reading the counts
+// and removing the branch each settle that capture first, as sent. (Attaching and removing drop the graph's run, so a
+// capture settled afterwards could not be asked for its result any more.)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCountingSettlesTheCaptureTest, "CarlaRGL.StampClock.CountingSettlesTheCapture",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FCountingSettlesTheCaptureTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RGLSceneTestUtil::GetGameWorld();
+    if (!TestNotNull(TEXT("game world"), World)) return false;
+    if (!TestTrue(TEXT("library has the UDP sequence range API"), RGLDynLoader::IsUdpSequenceRangeAvailable())) return false;
+    if (!TestTrue(TEXT("library has rgl_entity_set_id"), RGLDynLoader::IsEntityIdApiAvailable())) return false;
+    FTempDir Dir;
+    if (!TestFalse(TEXT("temp dir"), Dir.Path.empty())) return false;
+    carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 34);
+    std::string Fatal;
+    Rt.SetFatalHandler([&](const std::string& Why) { Fatal = Why; });
+    std::string Error;
+    if (!TestTrue(TEXT("start"), Rt.Start(&Error))) return false;
+    TestTrue(TEXT("tick 1"), Rt.OnTickAt(1, 10, 50 * kMs, kW0, kM0).has_value());
+    TestTrue(TEXT("tick 2"), Rt.OnTickAt(1, 11, 75 * kMs, kW0 + 25 * kMs, kM0 + 25 * kMs).has_value());
+    int32 Commits = 0, Fails = 0;
+    {
+        FRGLBackendImpl Backend;   // destroyed before Rt
+        Backend.SetUdpStampTraceForTest([&](const char* Step, int64_t, int64_t) {
+            const std::string S = Step;
+            Commits += S == "commit";
+            Fails += S == "fail";
+        });
+        Backend.SetStampClock(&Rt, 1);
+        FRGLSceneManager& SM = FRGLSceneManager::GetInstance(World);
+        const FTransform Tf(FRotator::ZeroRotator, FVector(-100000.f, -380000.f, RGLSceneTestUtil::kZ));
+        FRGLSessionHandle H = Backend.CreateSession(UdpConfig(47241), World);
+        if (!TestTrue(TEXT("wall UDP session"), H && Fatal.empty())) return false;
+        float Angle = 0.f;
+        int32 Frame = 0;
+        auto Tick = [&]() {
+            SM.AllowUpdateThisFrame_ForTest();
+            Backend.SetSimulationTime(0.0625 + 0.0025 * Frame++);
+            Backend.Tick(H, Tf, 0.1f, Angle, false, false);
+        };
+        const int32 Me = 0;
+        Tick();
+        TestEqual(TEXT("in flight"), Commits, 0);
+        TestTrue(TEXT("enable"), Backend.SetObjectHitCounting(H, &Me, true));
+        TestEqual(TEXT("attaching settles the capture"), Commits, 1);
+        Tick();
+        FRGLObjectHits Hits;
+        TestTrue(TEXT("counts"), Backend.GetObjectHits(H, Hits) && Hits.bValid);
+        TestEqual(TEXT("reading the counts settles the capture"), Commits, 2);
+        Tick();
+        TestEqual(TEXT("in flight again"), Commits, 2);
+        TestTrue(TEXT("disable"), Backend.SetObjectHitCounting(H, &Me, false));
+        TestEqual(TEXT("removing settles the capture"), Commits, 3);
+        Tick();
+        Backend.DestroySession(H);
+        Backend.SetStampClock(nullptr, 0);
+    }
+    TestEqual(TEXT("every capture committed"), Commits, 4);
+    TestEqual(TEXT("none failed"), Fails, 0);
+    TestEqual(TEXT("captures.log lines"), static_cast<int32>(ReadLines(Dir.Path / "captures.log").size()), 4);
+    TestTrue(*FString::Printf(TEXT("no fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str())), Fatal.empty());
+    return true;
+}
 }  // namespace RGLStampClockTests
 #endif  // !RGL_STAMP_CLOCK_TEST_LOGIC_ONLY
 #endif

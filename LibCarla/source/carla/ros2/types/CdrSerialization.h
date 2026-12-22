@@ -62,6 +62,18 @@
 #include "carla/ros2/types/msg/Vector3.h"
 #include "carla/ros2/types/msg/VehicleEmergencyStamped.h"
 #include "carla/ros2/types/msg/VelocityReport.h"
+#include "carla/ros2/types/msg/UUID.h" // tier4
+#include "carla/ros2/types/msg/Polygon.h" // tier4
+#include "carla/ros2/types/msg/ObjectClassification.h" // tier4
+#include "carla/ros2/types/msg/Shape.h" // tier4
+#include "carla/ros2/types/msg/DetectedObjectKinematics.h" // tier4
+#include "carla/ros2/types/msg/DetectedObject.h" // tier4
+#include "carla/ros2/types/msg/DetectedObjects.h" // tier4
+#include "carla/ros2/types/msg/TrackedObjectKinematics.h" // tier4
+#include "carla/ros2/types/msg/TrackedObject.h" // tier4
+#include "carla/ros2/types/msg/TrackedObjects.h" // tier4
+#include "carla/ros2/types/msg/ObjectLidarVisibility.h" // tier4
+#include "carla/ros2/types/msg/ObjectLidarVisibilityArray.h" // tier4
 
 namespace carla {
 namespace ros2 {
@@ -940,6 +952,240 @@ inline void deserialize_cdr(
     deserialize_cdr(cdr, t);
   }
 }
+
+// --------------------------------------------------------------------------
+// tier4: autoware_perception_msgs objects, unique_identifier_msgs/UUID,
+// geometry_msgs/Polygon and carla_autoware_msgs object LiDAR visibility.
+// --------------------------------------------------------------------------
+
+// Sequence of nested messages: uint32 length followed by the elements.
+// Macros rather than templates: an unqualified call in a template only sees
+// the overloads declared before it (the msg:: types bring no ADL into
+// carla::ros2), and these sequences hold types declared further down.
+#define CARLA_CDR_WRITE_SEQUENCE(cdr, v)              \
+  do {                                                \
+    (cdr) << static_cast<uint32_t>((v).size());       \
+    for (const auto& e_ : (v)) {                      \
+      serialize_cdr((cdr), e_);                       \
+    }                                                 \
+  } while (false)
+
+#define CARLA_CDR_READ_SEQUENCE(cdr, v, what)                              \
+  do {                                                                     \
+    uint32_t size_{0u};                                                    \
+    (cdr) >> size_;                                                        \
+    if (size_ > kMaxCdrSequenceElements) {                                 \
+      throw eprosima::fastcdr::exception::BadParamException(what);         \
+    }                                                                      \
+    (v).resize(static_cast<size_t>(size_));                                \
+    for (auto& e_ : (v)) {                                                 \
+      deserialize_cdr((cdr), e_);                                          \
+    }                                                                      \
+  } while (false)
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::UUID& m) {
+  cdr << m.uuid;
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::UUID& m) {
+  cdr >> m.uuid;
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::Polygon& m) {
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.points);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::Polygon& m) {
+  CARLA_CDR_READ_SEQUENCE(cdr, m.points, "Polygon::points length exceeds sane CDR sequence cap");
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::ObjectClassification& m) {
+  cdr << m.label;
+  cdr << m.probability;
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::ObjectClassification& m) {
+  cdr >> m.label;
+  cdr >> m.probability;
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::Shape& m) {
+  cdr << m.type;
+  serialize_cdr(cdr, m.footprint);
+  serialize_cdr(cdr, m.dimensions);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::Shape& m) {
+  cdr >> m.type;
+  deserialize_cdr(cdr, m.footprint);
+  deserialize_cdr(cdr, m.dimensions);
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::DetectedObjectKinematics& m) {
+  serialize_cdr(cdr, m.pose_with_covariance);
+  cdr << m.has_position_covariance;
+  cdr << m.orientation_availability;
+  serialize_cdr(cdr, m.twist_with_covariance);
+  cdr << m.has_twist;
+  cdr << m.has_twist_covariance;
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::DetectedObjectKinematics& m) {
+  deserialize_cdr(cdr, m.pose_with_covariance);
+  cdr >> m.has_position_covariance;
+  cdr >> m.orientation_availability;
+  deserialize_cdr(cdr, m.twist_with_covariance);
+  cdr >> m.has_twist;
+  cdr >> m.has_twist_covariance;
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::DetectedObject& m) {
+  cdr << m.existence_probability;
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.classification);
+  serialize_cdr(cdr, m.kinematics);
+  serialize_cdr(cdr, m.shape);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::DetectedObject& m) {
+  cdr >> m.existence_probability;
+  CARLA_CDR_READ_SEQUENCE(cdr, m.classification,
+      "DetectedObject::classification length exceeds sane CDR sequence cap");
+  deserialize_cdr(cdr, m.kinematics);
+  deserialize_cdr(cdr, m.shape);
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::DetectedObjects& m) {
+  serialize_cdr(cdr, m.header);
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.objects);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::DetectedObjects& m) {
+  deserialize_cdr(cdr, m.header);
+  CARLA_CDR_READ_SEQUENCE(cdr, m.objects,
+      "DetectedObjects::objects length exceeds sane CDR sequence cap");
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::TrackedObjectKinematics& m) {
+  serialize_cdr(cdr, m.pose_with_covariance);
+  serialize_cdr(cdr, m.twist_with_covariance);
+  serialize_cdr(cdr, m.acceleration_with_covariance);
+  cdr << m.orientation_availability;
+  cdr << m.is_stationary;
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::TrackedObjectKinematics& m) {
+  deserialize_cdr(cdr, m.pose_with_covariance);
+  deserialize_cdr(cdr, m.twist_with_covariance);
+  deserialize_cdr(cdr, m.acceleration_with_covariance);
+  cdr >> m.orientation_availability;
+  cdr >> m.is_stationary;
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::TrackedObject& m) {
+  serialize_cdr(cdr, m.object_id);
+  cdr << m.existence_probability;
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.classification);
+  serialize_cdr(cdr, m.kinematics);
+  serialize_cdr(cdr, m.shape);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::TrackedObject& m) {
+  deserialize_cdr(cdr, m.object_id);
+  cdr >> m.existence_probability;
+  CARLA_CDR_READ_SEQUENCE(cdr, m.classification,
+      "TrackedObject::classification length exceeds sane CDR sequence cap");
+  deserialize_cdr(cdr, m.kinematics);
+  deserialize_cdr(cdr, m.shape);
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::TrackedObjects& m) {
+  serialize_cdr(cdr, m.header);
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.objects);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::TrackedObjects& m) {
+  deserialize_cdr(cdr, m.header);
+  CARLA_CDR_READ_SEQUENCE(cdr, m.objects,
+      "TrackedObjects::objects length exceeds sane CDR sequence cap");
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::ObjectLidarVisibility& m) {
+  serialize_cdr(cdr, m.object_id);
+  cdr << m.actor_id;
+  cdr << m.status;
+  cdr << m.source;
+  cdr << m.observed_points;
+  cdr << m.ray_sampling_ratio;
+  cdr << m.estimated_full_points;
+  cdr << m.lidars_counted;
+  cdr << m.distance_m;
+  cdr << m.detection_evaluated;
+  cdr << m.detection_probability;
+  cdr << m.detected;
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::ObjectLidarVisibility& m) {
+  deserialize_cdr(cdr, m.object_id);
+  cdr >> m.actor_id;
+  cdr >> m.status;
+  cdr >> m.source;
+  cdr >> m.observed_points;
+  cdr >> m.ray_sampling_ratio;
+  cdr >> m.estimated_full_points;
+  cdr >> m.lidars_counted;
+  cdr >> m.distance_m;
+  cdr >> m.detection_evaluated;
+  cdr >> m.detection_probability;
+  cdr >> m.detected;
+}
+
+inline void serialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, const msg::ObjectLidarVisibilityArray& m) {
+  serialize_cdr(cdr, m.header);
+  serialize_cdr(cdr, m.capture_stamp);
+  cdr << m.frame;
+  cdr << m.lidars_expected;
+  cdr << m.lidars_counted;
+  cdr << m.scene_incomplete;
+  CARLA_CDR_WRITE_SEQUENCE(cdr, m.objects);
+}
+
+inline void deserialize_cdr(
+    eprosima::fastcdr::Cdr& cdr, msg::ObjectLidarVisibilityArray& m) {
+  deserialize_cdr(cdr, m.header);
+  deserialize_cdr(cdr, m.capture_stamp);
+  cdr >> m.frame;
+  cdr >> m.lidars_expected;
+  cdr >> m.lidars_counted;
+  cdr >> m.scene_incomplete;
+  CARLA_CDR_READ_SEQUENCE(cdr, m.objects,
+      "ObjectLidarVisibilityArray::objects length exceeds sane CDR sequence cap");
+}
+
+#undef CARLA_CDR_WRITE_SEQUENCE
+#undef CARLA_CDR_READ_SEQUENCE
 
 // ==========================================================================
 // Public API

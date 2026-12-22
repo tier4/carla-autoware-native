@@ -67,6 +67,7 @@ class ACustomV2XSensor;
 class AVehicleStatusSensor; // Autoware
 class AAutowareGnssSensor; // Autoware
 class ARGLLidar; // tier4: RGL GPU-accelerated LiDAR
+class AAutowareObjectsSensor; // tier4: Autoware object ground truth / detection
 
 namespace carla {
 namespace sensor {
@@ -119,7 +120,8 @@ namespace sensor {
     // Registered unconditionally (also without ENABLE_RGL) so the server and every
     // client agree on the ids.
     std::pair<AInertialMeasurementUnitHighPrecision *, s11n::IMUSerializer>, // tier4: high-precision IMU
-    std::pair<ARGLLidar *, s11n::LidarSerializer> // tier4: RGL GPU-accelerated LiDAR
+    std::pair<ARGLLidar *, s11n::LidarSerializer>, // tier4: RGL GPU-accelerated LiDAR
+    std::pair<AAutowareObjectsSensor *, s11n::NoopSerializer> // tier4: Autoware object ground truth / detection
   >;
 
 } // namespace sensor
@@ -161,5 +163,6 @@ namespace sensor {
 #include "Carla/Autoware/Sensors/VehicleStatusSensor.h" // Autoware
 #include "Carla/Autoware/Sensors/AutowareGnssSensor.h" // Autoware
 #include "Carla/Sensor/RGLLidar.h" // tier4: RGL GPU-accelerated LiDAR
+#include "Carla/Autoware/Sensors/AutowareObjectsSensor.h" // tier4: Autoware object ground truth / detection
 
 #endif // LIBCARLA_SENSOR_REGISTRY_WITH_SENSOR_INCLUDES

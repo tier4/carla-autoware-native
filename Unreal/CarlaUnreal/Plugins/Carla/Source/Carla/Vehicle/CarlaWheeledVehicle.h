@@ -151,6 +151,10 @@ public:
   UFUNCTION(Category = "CARLA Wheeled Vehicle", BlueprintCallable)
   FVector GetVehicleBoundingBoxExtent() const;
 
+  /// Actor-local cuboid including factory fittings with doors in their closed pose.
+  /// Independent of VehicleBounds used by collision and the public actor API.
+  FBox GetClosedVehicleCuboid() const;
+
   /// Get vehicle's bounding box component.
   UFUNCTION(Category = "CARLA Wheeled Vehicle", BlueprintCallable)
   UBoxComponent *GetVehicleBoundingBox() const

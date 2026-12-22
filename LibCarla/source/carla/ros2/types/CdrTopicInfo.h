@@ -56,6 +56,18 @@
 #include "carla/ros2/types/msg/Vector3.h"
 #include "carla/ros2/types/msg/VehicleEmergencyStamped.h"
 #include "carla/ros2/types/msg/VelocityReport.h"
+#include "carla/ros2/types/msg/UUID.h" // tier4
+#include "carla/ros2/types/msg/Polygon.h" // tier4
+#include "carla/ros2/types/msg/ObjectClassification.h" // tier4
+#include "carla/ros2/types/msg/Shape.h" // tier4
+#include "carla/ros2/types/msg/DetectedObjectKinematics.h" // tier4
+#include "carla/ros2/types/msg/DetectedObject.h" // tier4
+#include "carla/ros2/types/msg/DetectedObjects.h" // tier4
+#include "carla/ros2/types/msg/TrackedObjectKinematics.h" // tier4
+#include "carla/ros2/types/msg/TrackedObject.h" // tier4
+#include "carla/ros2/types/msg/TrackedObjects.h" // tier4
+#include "carla/ros2/types/msg/ObjectLidarVisibility.h" // tier4
+#include "carla/ros2/types/msg/ObjectLidarVisibilityArray.h" // tier4
 
 namespace carla {
 namespace ros2 {
@@ -603,6 +615,141 @@ template<> struct CdrTopicInfo<msg::VelocityReport> {
   }
   // Header(268) + 3 x float32.
   static size_t max_serialized_size() { return 280u; }
+};
+
+// tier4: object recognition (sensor.other.autoware_objects). Hashes computed with
+// rosidl (ros:jazzy-ros-base) from autoware_msgs bb8e7bf and Util/ROS2/carla_autoware_msgs.
+
+template<> struct CdrTopicInfo<msg::UUID> {
+  static const char* type_name() {
+    return "unique_identifier_msgs::msg::dds_::UUID_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_1b8e8aca958cbea28fe6ef60bf6c19b683c97a9ef60bb34752067d0f2f7ab437";
+  }
+  // uint8[16].
+  static size_t max_serialized_size() { return 16u; }
+};
+
+template<> struct CdrTopicInfo<msg::Polygon> {
+  static const char* type_name() {
+    return "geometry_msgs::msg::dds_::Polygon_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_3782f9f0bf044964d692d6c017d705e37611afb1f0bf6a9dee248a7dda0f784a";
+  }
+  // Sequence of Point32 (hint: 64 points).
+  static size_t max_serialized_size() { return 4u + 12u * 64u; }
+};
+
+template<> struct CdrTopicInfo<msg::ObjectClassification> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::ObjectClassification_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_38131fef2df46486c20c12c238faf778328309f4c3e9daa6ffd621732e48dd19";
+  }
+  // uint8 + padding + float32.
+  static size_t max_serialized_size() { return 8u; }
+};
+
+template<> struct CdrTopicInfo<msg::Shape> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::Shape_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_1a32ac3073c17e4822d39b7f4c263eb1c4a2bacbf707d6db96e77e867063562b";
+  }
+  // uint8 + empty Polygon + Vector3 (hint).
+  static size_t max_serialized_size() { return 64u; }
+};
+
+template<> struct CdrTopicInfo<msg::DetectedObjectKinematics> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::DetectedObjectKinematics_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_a01b4e06aa855e7a501b1af1e7c6a9eddb70e728e8f1195372ff5801cae1c9eb";
+  }
+  // PoseWithCovariance + TwistWithCovariance + flags.
+  static size_t max_serialized_size() { return 704u; }
+};
+
+template<> struct CdrTopicInfo<msg::DetectedObject> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::DetectedObject_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_395e8cae03c45c86ddb3263f9db58f5a1364bdabdcec56c24c817a372f7d566f";
+  }
+  // One classification, BOUNDING_BOX shape (hint).
+  static size_t max_serialized_size() { return 800u; }
+};
+
+template<> struct CdrTopicInfo<msg::DetectedObjects> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::DetectedObjects_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_2facd6b15786cbd1f720cdd23d22e6d60d2e7e83b8dff8fd401330e24edb187b";
+  }
+  // Header + 128 objects (hint; the buffer grows beyond it).
+  static size_t max_serialized_size() { return 268u + 4u + 800u * 128u; }
+};
+
+template<> struct CdrTopicInfo<msg::TrackedObjectKinematics> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::TrackedObjectKinematics_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_9bcc5af91f7802926c091b89fea44d29f8ce04cb34bd62b98844afab21e49ec7";
+  }
+  // Pose/Twist/Accel with covariance + flags.
+  static size_t max_serialized_size() { return 1056u; }
+};
+
+template<> struct CdrTopicInfo<msg::TrackedObject> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::TrackedObject_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_3feae2f15953814466d9c0b88485f423d18d94c351877d8fd1645270222c3526";
+  }
+  // UUID + one classification + kinematics + BOUNDING_BOX shape (hint).
+  static size_t max_serialized_size() { return 1168u; }
+};
+
+template<> struct CdrTopicInfo<msg::TrackedObjects> {
+  static const char* type_name() {
+    return "autoware_perception_msgs::msg::dds_::TrackedObjects_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_3559bd4e62ce8a4d96e32720c02bbe656cc090bb2b3f3f91f52a7c3ab095417a";
+  }
+  // Header + 128 objects (hint; the buffer grows beyond it).
+  static size_t max_serialized_size() { return 268u + 4u + 1168u * 128u; }
+};
+
+template<> struct CdrTopicInfo<msg::ObjectLidarVisibility> {
+  static const char* type_name() {
+    return "carla_autoware_msgs::msg::dds_::ObjectLidarVisibility_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_fa8e36ab8dbcab49c895579901ba9b66072e9d5ef3c7768bc990738b641358ea";
+  }
+  // Util/ROS2/carla_autoware_msgs/msg/ObjectLidarVisibility.msg
+  static size_t max_serialized_size() { return 56u; }
+};
+
+template<> struct CdrTopicInfo<msg::ObjectLidarVisibilityArray> {
+  static const char* type_name() {
+    return "carla_autoware_msgs::msg::dds_::ObjectLidarVisibilityArray_";
+  }
+  static const char* type_hash() {
+    return "RIHS01_48dbc3910729afbc33775d2dfaccef8d7d460226b8a0a0d3f1eb556211490ec6";
+  }
+  // Header + capture stamp + counters + 128 objects (hint).
+  static size_t max_serialized_size() { return 268u + 32u + 56u * 128u; }
 };
 
 } // namespace ros2

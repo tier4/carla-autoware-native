@@ -60,6 +60,7 @@ CARLA_CHECK_ROS2_SENSOR_TYPE(ASceneCaptureCamera_RayTracedLensDistance, SceneCap
 CARLA_CHECK_ROS2_SENSOR_TYPE(ASceneCaptureCamera_RayTracedLensInstance, SceneCaptureCamera_RayTracedLensInstance);
 CARLA_CHECK_ROS2_SENSOR_TYPE(AInertialMeasurementUnitHighPrecision, InertialMeasurementUnitHighPrecision);
 CARLA_CHECK_ROS2_SENSOR_TYPE(ARGLLidar, RGLLidar);
+CARLA_CHECK_ROS2_SENSOR_TYPE(AAutowareObjectsSensor, AutowareObjectsSensor);
 static_assert(carla::sensor::SensorRegistry::size() == carla::ros2::ESensors::SensorTypeCount,
     "carla::ros2::ESensors needs one entry per SensorRegistry item");
 #undef CARLA_CHECK_ROS2_SENSOR_TYPE

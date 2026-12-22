@@ -47,10 +47,14 @@ void AVehicleStatusSensor::Set(const FActorDescription &ActorDescription)
   const auto &Attributes = ActorDescription.Variations;
   bPublishAutowareLocalization = UActorBlueprintFunctionLibrary::RetrieveActorAttributeToBool(
       TEXT("publish_autoware_localization_ground_truth"), Attributes, false);
+  // tier4: read the attribute's value text directly. These attributes are
+  // declared Float, and RetrieveActorAttributeToString refuses a non-String
+  // attribute (logs an error and returns the default), so every anchor value
+  // used to be ignored.
   const auto GetDouble = [&Attributes](const TCHAR *Name, double Default)
   {
-    const FString Value = UActorBlueprintFunctionLibrary::RetrieveActorAttributeToString(Name, Attributes, TEXT(""));
-    return Value.IsEmpty() ? Default : FCString::Atod(*Value);
+    const FActorAttribute *Attribute = Attributes.Find(Name);
+    return (Attribute == nullptr || Attribute->Value.IsEmpty()) ? Default : FCString::Atod(*Attribute->Value);
   };
   LocalizationReferenceMap[0] = GetDouble(TEXT("reference_map_x"), 0.0);
   LocalizationReferenceMap[1] = GetDouble(TEXT("reference_map_y"), 0.0);

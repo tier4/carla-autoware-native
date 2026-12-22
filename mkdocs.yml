@@ -59,6 +59,7 @@ nav:
   - AV stacks:
     - 'av_stacks.md'
     - 'Autoware': 'autoware.md'
+    - 'Autoware object ground truth': 'autoware_objects.md'
     - Alpamayo 2 Super:
       - 'nvidia_alpamayo.md'
       - 'Architecture and control': 'nvidia_alpamayo_architecture.md'
