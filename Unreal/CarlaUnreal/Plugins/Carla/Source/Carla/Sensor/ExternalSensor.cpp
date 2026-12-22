@@ -19,6 +19,15 @@ void AExternalSensor::PostPhysTick(UWorld*, ELevelTick, float)
     {
       Carrier = Parent;
     }
+#if __has_include("ISimulationSensorTimestamp.h")
+    if (GetEpisode().GetStampClock())
+    {
+      const auto Stamp = GetEpisode().GetWallFrameNs();
+      if (!Stamp.IsSet()) return;
+      ExternalSession->SetOutputTimestamp({FMath::RoundToInt64(GetEpisode().GetElapsedGameTime() * 1.e9),
+                                           Stamp.GetValue()});
+    }
+#endif
     ExternalSession->Update(Carrier, GetActorTransform(), GetEpisode().GetElapsedGameTime());
   }
 #endif

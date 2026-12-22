@@ -76,52 +76,55 @@ void ACollisionSensor::OnCollisionEvent(
   const auto& CurrentEpisode = GetEpisode();
   constexpr float TO_METERS = 1e-2;
   NormalImpulse *= TO_METERS;
-  GetDataStream(*this).SerializeAndSend(
-    *this,
-    CurrentEpisode.SerializeActor(Actor),
-    CurrentEpisode.SerializeActor(OtherActor),
-    carla::geom::Vector3D(
-      (float)NormalImpulse.X,
-      (float)NormalImpulse.Y,
-      (float)NormalImpulse.Z));
-  // record the collision event
-  if (CurrentEpisode.GetRecorder()->IsEnabled()) {
+  const carla::geom::Vector3D Impulse(
+      static_cast<float>(NormalImpulse.X),
+      static_cast<float>(NormalImpulse.Y),
+      static_cast<float>(NormalImpulse.Z));
+
+  // Snapshot the participants, transform and frame at the hit. The primary
+  // has already advanced its frame counter, but physics has not handed off
+  // that frame's time yet. Both output paths must wait for the same stamp.
+  const AActor* Parent = GetAttachParentActor();
+  const FTransform Relative = Parent
+      ? GetActorTransform().GetRelativeTransform(Parent->GetActorTransform())
+      : GetActorTransform();
+  auto Publish = [Weak = TWeakObjectPtr<ACollisionSensor>(this),
+      Data = GetDataStream(*this), First = CurrentEpisode.SerializeActor(Actor),
+      Second = CurrentEpisode.SerializeActor(OtherActor), Impulse, Relative,
+      OtherId = OtherActor->GetUniqueID()]() mutable
+  {
+    auto* Self = Weak.Get();
+    if (!Self) return;
+    if (Self->GetEpisode().HasExternalTime())
+    {
+      Data.SetTimestamp(Self->GetEpisode().GetElapsedGameTime());
+    }
+    Data.SerializeAndSend(*Self, First, Second, Impulse);
+#if defined(WITH_ROS2)
+    auto ROS2 = carla::ros2::ROS2::GetInstance();
+    if (ROS2->IsEnabled())
+    {
+      auto StreamId = carla::streaming::detail::token_type(Self->GetToken()).get_stream_id();
+      ROS2->ProcessDataFromCollisionSensor(0, StreamId, Relative, OtherId, Impulse, Self);
+    }
+#endif
+  };
+  if (CurrentEpisode.HasExternalTime())
+  {
+    auto* Active = UCarlaStatics::GetCurrentEpisode(GetWorld());
+    if (Active == &CurrentEpisode)
+    {
+      Active->GetSensorManager().DispatchAfterPhysics(MoveTemp(Publish));
+    }
+  }
+  else
+  {
+    Publish();
+  }
+
+  if (CurrentEpisode.GetRecorder()->IsEnabled())
+  {
     CurrentEpisode.GetRecorder()->AddCollision(Actor, OtherActor);
   }
-
   CollisionRegistry.emplace_back(CurrentFrame, Actor, OtherActor);
-
-  // ROS2
-#if defined(WITH_ROS2)
-  auto ROS2 = carla::ros2::ROS2::GetInstance();
-  if (ROS2->IsEnabled())
-  {
-    TRACE_CPUPROFILER_EVENT_SCOPE_STR("ROS2 Send");
-    auto StreamId = carla::streaming::detail::token_type(GetToken()).get_stream_id();
-    auto NormalImpulseVector = carla::geom::Vector3D(
-      (float)NormalImpulse.X,
-      (float)NormalImpulse.Y,
-      (float)NormalImpulse.Z);
-    AActor* ParentActor = GetAttachParentActor();
-    if (ParentActor)
-    {
-      FTransform LocalTransformRelativeToParent = GetActorTransform().GetRelativeTransform(ParentActor->GetActorTransform());
-      ROS2->ProcessDataFromCollisionSensor(
-        0, StreamId,
-        LocalTransformRelativeToParent,
-        OtherActor->GetUniqueID(),
-        NormalImpulseVector,
-        this);
-    }
-    else
-    {
-      ROS2->ProcessDataFromCollisionSensor(
-        0, StreamId,
-        GetActorTransform(),
-        OtherActor->GetUniqueID(),
-        NormalImpulseVector,
-        this);
-    }
-  }
-#endif
 }

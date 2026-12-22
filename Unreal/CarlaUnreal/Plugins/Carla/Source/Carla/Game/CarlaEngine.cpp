@@ -700,6 +700,18 @@ void FCarlaEngine::NotifyBeginEpisode(UCarlaEpisode &Episode)
     ExternalClock.Reset();
     ExternalClock = FExternalSimulationClock::Open(*Episode.GetWorld());
     Episode.bExternalTime = ExternalClock.IsValid();
+    if (ExternalClock)
+    {
+      // The provider may keep a monotonic epoch through travel. Start the
+      // first delta at acquisition, without publishing an extra /clock tick.
+      Episode.ElapsedGameTime = ExternalClock->FrameSeconds();
+      UE_LOG(LogCarla, Log, TEXT("External clock acquired for %s at %.9f s"),
+          *Episode.GetWorld()->GetName(), Episode.ElapsedGameTime);
+    }
+    else
+    {
+      UE_LOG(LogCarla, Log, TEXT("External clock unavailable, using UE tick time"));
+    }
   }
 #endif
   Episode.EpisodeSettings.FixedDeltaSeconds = FCarlaEngine_GetFixedDeltaSeconds();
@@ -1128,6 +1140,10 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
     {
       CurrentEpisode->TickTimers(DeltaSeconds);
     }
+    else if (World == CurrentEpisode->GetWorld())
+    {
+      CurrentEpisode->GetSensorManager().BeginExternalFrame();
+    }
     CheckStampClock();
   }
 }
@@ -1161,7 +1177,7 @@ bool FCarlaEngine::SetUpStampClock(const UCarlaSettings &Settings)
   {
     IgnoredText += (IgnoredText.empty() ? "" : ",") + Arg;
   }
-#if CARLA_HAS_EXTERNAL_CLOCK
+#if CARLA_HAS_EXTERNAL_CLOCK && !__has_include("ISimulationSensorTimestamp.h")
   if (Parsed->mode != carla::ros2::StampMode::Sim &&
       IModularFeatures::Get().IsModularFeatureAvailable(ISimulationClockProvider::FeatureName()))
   {
@@ -1204,6 +1220,14 @@ bool FCarlaEngine::SetUpStampClock(const UCarlaSettings &Settings)
   // DefaultStampBackNs). It assumes ticks of at most kStampMaxTickNs; a
   // longer tick fails the run (StampClockRuntime::OnTick).
   Config.back_ns = carla::ros2::DefaultStampBackNs();
+#if CARLA_HAS_EXTERNAL_CLOCK
+  if (IModularFeatures::Get().IsModularFeatureAvailable(ISimulationClockProvider::FeatureName()))
+  {
+    // Rendering stalls can span many fixed solver steps on the primary.
+    Config.back_ns = FMath::Max<int64>(Config.back_ns, UCarlaEpisode::ExternalMaxLagNs);
+    Config.history_ns = FMath::Max<int64>(Config.history_ns, Config.back_ns);
+  }
+#endif
   auto Runtime = std::make_shared<carla::ros2::StampClockRuntime>(
       Config, carla::ros2::NewStampRunId());
   // A fatal error stops the server where it is raised (any thread): no tick
@@ -1563,9 +1587,9 @@ void FCarlaEngine::OnPostTick(UWorld *World, ELevelTick TickType, float DeltaSec
     {
       const double Frame = ExternalClock->FrameSeconds();
       const double Previous = CurrentEpisode->GetElapsedGameTime();
-      if (Previous > 0.0 && Frame > Previous)
-        ObservationDelta = static_cast<float>(Frame - Previous);
+      ObservationDelta = static_cast<float>(FMath::Max(0.0, Frame - Previous));
       CurrentEpisode->SetTimers(Frame, Frame);
+      CurrentEpisode->GetSensorManager().PrepareExternalFrame(World, Frame);
     }
 #endif
     // First, so that the frame sent below carries what a replay just set

@@ -45,6 +45,8 @@ public:
     return ActiveLidars.Num();
   }
 
+  void PrepareExternalFrame(double FrameSeconds);
+
   void StartLidarSimulations(UWorld *World, float DeltaSeconds);
 
   void FinishLidarSimulations(UWorld *World, float DeltaSeconds);

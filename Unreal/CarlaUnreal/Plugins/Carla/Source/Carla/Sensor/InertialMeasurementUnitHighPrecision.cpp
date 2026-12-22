@@ -287,7 +287,8 @@ void AInertialMeasurementUnitHighPrecision::StopRawSink()
 // convention to the standard IMU.
 carla::geom::Vector3D AInertialMeasurementUnitHighPrecision::ComputeGyroscope()
 {
-  const float CurrentTime = GetWorld()->GetTimeSeconds();
+  const double CurrentTime = GetEpisode().HasExternalTime()
+      ? GetEpisode().GetElapsedGameTime() : static_cast<float>(GetWorld()->GetTimeSeconds());
   const FQuat CurrentRotation =
       GetRootComponent()->GetComponentTransform().GetRotation();
 
@@ -299,7 +300,7 @@ carla::geom::Vector3D AInertialMeasurementUnitHighPrecision::ComputeGyroscope()
     return carla::geom::Vector3D{};
   }
 
-  const float DeltaTime = CurrentTime - PrevGyroTime;
+  const float DeltaTime = static_cast<float>(CurrentTime - PrevGyroTime);
   PrevGyroTime = CurrentTime;
 
   if (DeltaTime <= 0.0f)
@@ -331,6 +332,25 @@ carla::geom::Vector3D AInertialMeasurementUnitHighPrecision::ComputeGyroscope()
 // =========================================================================
 // Substep callback registration / teardown.
 // =========================================================================
+
+void AInertialMeasurementUnitHighPrecision::FeedSubstepProxy()
+{
+  if (FIMUSubstepInput* Input = SubstepCallback->GetProducerInputData_External())
+  {
+    Input->Proxy = VehicleProxy;
+  }
+}
+
+void AInertialMeasurementUnitHighPrecision::PrepareObservation(double FrameSeconds)
+{
+  Super::PrepareObservation(FrameSeconds);
+  // Chaos consumes an input per game frame, even when sensor_tick suppresses
+  // this frame's publication. Keep sampling between two sensor observations.
+  if (SubstepCallback && PhysicsOwner.IsValid())
+  {
+    FeedSubstepProxy();
+  }
+}
 
 void AInertialMeasurementUnitHighPrecision::RegisterSubstepCallback()
 {
@@ -416,7 +436,7 @@ void AInertialMeasurementUnitHighPrecision::PublishSubstepSample(
     bool bSendToClient)
 {
   auto DataStream = GetDataStream(*this);
-  if (bSendToClient && LastSampleNs >= 0)
+  if (bSendToClient && GetEpisode().HasExternalTime())
     DataStream.SetTimestamp(GetEpisode().GetElapsedGameTime() - TimeOffsetSeconds);
 
 #if PLATFORM_LINUX
@@ -501,10 +521,14 @@ static void EmitZOHSamples(
     float OutputRateHz,
     float DeltaTime)
 {
-  const int32 N = FMath::Max(1, FMath::RoundToInt(OutputRateHz * DeltaTime));
+  // A long render stall must not enqueue an unbounded ZOH replay.
+  const double Span = Sensor->GetEpisode().HasExternalTime()
+      ? FMath::Min<double>(DeltaTime, UCarlaEpisode::ExternalMaxLagNs * 1.e-9) : DeltaTime;
+  const int32 N = FMath::Max(1, FMath::RoundToInt(OutputRateHz * static_cast<float>(Span)));
   const carla::geom::Vector3D G = Sensor->ComputeGyroscope();
   const carla::geom::Vector3D A = Sensor->ComputeAccelerometerAtTime(
-      Sensor->GetWorld()->GetTimeSeconds());
+      Sensor->GetEpisode().HasExternalTime() ? Sensor->GetEpisode().GetElapsedGameTime()
+                                             : static_cast<float>(Sensor->GetWorld()->GetTimeSeconds()));
   const float Compass = Sensor->ComputeCompass();
   for (int32 k = 0; k < N; ++k)
   {
@@ -512,7 +536,7 @@ static void EmitZOHSamples(
     // Sample k=0 is the oldest (furthest before the frame stamp),
     // sample k=N-1 is the most recent (at the frame stamp).
     const double tOffset =
-        static_cast<double>(N - 1 - k) * static_cast<double>(DeltaTime) / N;
+        static_cast<double>(N - 1 - k) * Span / N;
     Sensor->PublishSubstepSample(tOffset, A, G, Compass, k == N - 1);
   }
 }
@@ -553,15 +577,14 @@ void AInertialMeasurementUnitHighPrecision::StartRos2PacingOnce()
   }
   Ros2Pacing = Config;
   Ros2Pacer = std::make_unique<carla::ros2::ImuPacer>();
-  // Never two publishes closer than 1 ms (or the fixed interval if shorter),
-  // also when a late or new batch pulls releases forward.
-  Ros2Pacer->SetMinGap(Config.mode == carla::ros2::ImuPacingConfig::Mode::Fixed
-      ? std::min(Config.interval_s, 0.001) : 0.001);
-  // A render stall can deliver more than one frame of solved data at once.
-  // Bound auto-mode backlog by two seconds at the configured sample rate.
-  const int32 Pending = GetEpisode().HasExternalTime() && ConfiguredMode == EIMUOutputMode::Auto
-      ? FMath::Clamp(FMath::CeilToInt(2.f * OutputRateHz), 64, 8192) : 64;
-  Ros2Pacer->SetMaxPending(static_cast<std::size_t>(Pending));
+  const bool External = GetEpisode().HasExternalTime();
+  // An external solver can deliver 200 samples per 50 ms. A 1 ms floor
+  // would throttle that stream to 1 kHz even with an arbitrarily large queue.
+  // Keep scheduled offsets but let the worker catch up after a late batch.
+  const double StockGap = Config.mode == carla::ros2::ImuPacingConfig::Mode::Fixed
+      ? std::min(Config.interval_s, 0.001) : 0.001;
+  Ros2Pacer->SetMinGap(External ? 0.0 : StockGap);
+  Ros2Pacer->SetMaxPending(External ? MaxPendingSamples : 64);
   Ros2Pacer->Start();
   UE_LOG(LogCarla, Log, TEXT("%s: ROS 2 publish paced (%s)"), *GetName(), *Text);
 }
@@ -656,7 +679,8 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
   }
 
   // Auto / Substep mode: try to register the substep callback on first tick.
-  if (SubstepCallback == nullptr && VehicleProxy == nullptr)
+  const bool bRegistering = SubstepCallback == nullptr && VehicleProxy == nullptr;
+  if (bRegistering)
   {
     RegisterSubstepCallback();
   }
@@ -671,10 +695,10 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
     return;
   }
 
-  // Feed the current proxy to the physics thread for the next step.
-  if (FIMUSubstepInput* InData = SubstepCallback->GetProducerInputData_External())
+  // Keep the original update for stock UE and the registration frame.
+  if (!GetEpisode().HasExternalTime() || bRegistering)
   {
-    InData->Proxy = VehicleProxy;
+    FeedSubstepProxy();
   }
 
   // Drain all substep samples accumulated since the last frame.
@@ -691,9 +715,29 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
       [FrameNs](const FIMUSubstepSample& Sample) { return Sample.SolvedNs > FrameNs; });
   if (Future != INDEX_NONE)
   {
-    DeferredSamples.Append(Frame.GetData() + Future, Frame.Num() - Future);
+    // Preserve the newest solves, but never publish a future observation.
+    const int32 Start = FMath::Max(Future, Frame.Num() - MaxPendingSamples);
+    if (Start > Future)
+    {
+      UE_LOG(LogCarla, Warning, TEXT("%s: dropped %d deferred IMU samples"),
+          *GetName(), Start - Future);
+    }
+    DeferredSamples.Append(Frame.GetData() + Start, Frame.Num() - Start);
     Frame.SetNum(Future);
     if (Frame.IsEmpty()) return;
+  }
+  if (GetEpisode().HasExternalTime() && !Frame.IsEmpty())
+  {
+    const int64 Oldest = FrameNs - UCarlaEpisode::ExternalMaxLagNs;
+    int32 Skip = FMath::Max(0, Frame.Num() - MaxPendingSamples);
+    while (Skip < Frame.Num() && Frame[Skip].SolvedNs < Oldest) ++Skip;
+    if (Skip)
+    {
+      UE_LOG(LogCarla, Warning, TEXT("%s: dropped %d stale IMU samples"), *GetName(), Skip);
+      Frame.RemoveAt(0, Skip, EAllowShrinking::No);
+      ResetSubstepHistory();
+      LastSampleNs = -1;
+    }
   }
   // In auto mode, select actual solved samples at the requested output rate.
   // Explicit substep mode retains every solve. Never synthesize a sample in the future.
@@ -712,6 +756,16 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
     }
     Frame.SetNum(Count);
     if (Frame.IsEmpty()) return;
+  }
+  else if (!Frame.IsEmpty() && Frame[0].SolvedNs >= 0)
+  {
+    // Explicit substep mode: account for gaps after dropping a backlog.
+    for (auto& Sample : Frame)
+    {
+      if (LastSampleNs >= 0 && Sample.SolvedNs > LastSampleNs)
+        Sample.Dt = static_cast<float>(double(Sample.SolvedNs - LastSampleNs) * 1.e-9);
+      LastSampleNs = Sample.SolvedNs;
+    }
   }
   const int32 N = Frame.Num();
 

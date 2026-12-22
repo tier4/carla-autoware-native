@@ -357,8 +357,10 @@ void UCarlaEpisode::PublishFrameTime()
     // Wall mode: one interval per tick, int64 ns only. The ROS 2 frame stamp
     // (and /clock) is P(s_k); simulation time itself is not changed.
     const int64_t SimNs = carla::ros2::SimTimeNs(ElapsedGameTime);
+    WallFrameNs.Reset();
     const std::optional<int64_t> StampNs = StampClock->OnTick(
-        StampClockEpisode, FCarlaEngine::GetFrameCounter(), SimNs);
+        StampClockEpisode, FCarlaEngine::GetFrameCounter(), SimNs,
+        HasExternalTime());
     if (!StampNs)
     {
       // The run failed (the fatal handler reported it): output nothing more,
@@ -366,6 +368,7 @@ void UCarlaEpisode::PublishFrameTime()
       ROS2->DisableOutputs();
       return;
     }
+    WallFrameNs = *StampNs;
     if (ROS2->IsEnabled())
       ROS2->SetTimestampNs(*StampNs);
     return;

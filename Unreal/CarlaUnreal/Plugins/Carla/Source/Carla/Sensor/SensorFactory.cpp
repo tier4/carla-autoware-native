@@ -209,7 +209,9 @@ FActorSpawnResult ASensorFactory::SpawnActor(
 
     Sensor->SetEpisode(*Episode);
 #if CARLA_HAS_SENSOR_PROVIDERS
-    if (auto* Provider = ExternalProviders.FindRef(Description.Id))
+    // Mirrored actors keep their identity but never open a second device.
+    if (auto* Provider = ExternalProviders.FindRef(Description.Id);
+        Episode->bIsPrimaryServer && Provider)
     {
       if (!ExternalSensors::Providers().Contains(Provider))
       {

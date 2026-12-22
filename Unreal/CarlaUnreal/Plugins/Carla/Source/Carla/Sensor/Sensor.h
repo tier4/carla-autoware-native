@@ -145,6 +145,9 @@ public:
 
   void PostPhysTickInternal(UWorld *World, ELevelTick TickType, float DeltaSeconds);
 
+  /// Latch once before both secondary replication and parallel LiDAR dispatch.
+  virtual void PrepareObservation(double FrameSeconds);
+
   bool IsReadyToTick() const
   {
     return ReadyToTick;
@@ -332,7 +335,9 @@ private:
   /// Allows the sensor to tick using the configured UE5 tick interval.
   bool ReadyToTick = false;
 
-  /// Elapsed time computed by UE5's tick scheduler for the most recent Tick().
+  double PreviousObservation = -1.0;
+
+  /// The scheduler interval on stock UE, or the time between external observations.
   float ReadyToTickDeltaSeconds = 0.0f;
 
   /// Multi-GPU secondary: ticks are driven by the primary's frames.

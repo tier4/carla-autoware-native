@@ -302,7 +302,8 @@ static carla::geom::Vector3D FWorldObserver_GetAcceleration(
     const float DeltaSeconds)
 {
   FVector &PreviousVelocity = View.GetActorInfo()->Velocity;
-  const FVector Acceleration = (Velocity - PreviousVelocity) / DeltaSeconds;
+  const FVector Acceleration = DeltaSeconds > 0.0f
+      ? (Velocity - PreviousVelocity) / DeltaSeconds : FVector::ZeroVector;
   PreviousVelocity = Velocity;
   return
   {

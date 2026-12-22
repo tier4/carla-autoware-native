@@ -172,6 +172,14 @@ The `-ros2-camera-qos=`, `-ros2-lidar-qos=` and `-ros2-imu-qos=` server options 
 
 The client stream (`listen()`) of `sensor.other.imu_highprecision` receives one sample per sensor tick, the newest, so `sensor_tick` applies to it as to every other sensor. The samples in between reach only ROS 2 and the raw sink.
 
+**External simulation clocks**
+
+The primary samples the optional engine clock after physics. The startup log reports acquisition or fallback on builds exposing the clock interface. On a stock engine the existing tick scheduler still supplies the intervals. With an external clock, the scheduler selects which sensors are due and each sensor measures elapsed time from its previous observation. A repeated solver timestamp produces no new observation. Collision events retain their hit-frame data until the frame time is available. A mirrored external sensor on a secondary does not open an output session.
+
+For a high-precision IMU, `substep_mode=substep` sends every available solve to ROS 2 and the raw sink. The client receives the newest solve at each sensor tick. In `auto` mode it receives the newest selected solve. Both carry the actual solve time. The upsample fallback uses the observation interval. The external pacer and the queue of future solves each hold up to 8,192 samples. At 4 kHz, a 50 ms tick produces 200 solves. Backlogs older than two seconds are discarded with a warning. Pacing cannot prevent drops in a downstream subscription. Use matching reliable QoS and sufficient history on both ends for loss-sensitive tests, for example `-ros2-imu-pacing=substep -ros2-imu-qos=reliable:8192`.
+
+Use `--ros2` with `use_sim_time=true` for simulation stamps. When the external provider supports mapped timestamps, `--ros2 -ros2-stamp-clock=wall -ros2-stamp-log-dir=/absolute/path/to/new-run` also works with `use_sim_time=false`. Supply a fresh writable directory. The host passes the mapped frame stamp to external sessions before capture. Native asynchronous camera and DVS outputs still have the wall-mode restriction. Client timestamps remain in simulation time. Treat each map load as a new episode and clear any per-sensor history.
+
 The steering tire angle in `control_cmd` and `steering_status` is in radians, positive to the left. The `ros2_autoware_steering_map` vehicle attribute selects the conversion in both directions; set it before spawning:
 
 ```py

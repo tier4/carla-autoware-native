@@ -17,10 +17,18 @@ public:
 
   void DeRegisterSensor(ASensor* Sensor);
 
+  void BeginExternalFrame();
+  void PrepareExternalFrame(UWorld* World, double FrameSeconds);
+
+  // Game-thread events raised between the frame counter and clock updates.
+  void DispatchAfterPhysics(TUniqueFunction<void()>&& Event);
+
   void PostPhysTick(UWorld *World, ELevelTick TickType, float DeltaSeconds);
 
 private:
 
   TArray<ASensor*> SensorList;
+  bool bAwaitingFrameTime = false;
+  TArray<TUniqueFunction<void()>> PendingEvents;
 
 };

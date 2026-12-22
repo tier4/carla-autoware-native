@@ -53,6 +53,18 @@ void UCarlaLidarSubsystem::UnregisterLidar(ARayCastSemanticLidar *Lidar)
   ActiveLidars.RemoveAll([](const TWeakObjectPtr<ARayCastSemanticLidar>& Ptr) { return !Ptr.IsValid(); });
 }
 
+void UCarlaLidarSubsystem::PrepareExternalFrame(double FrameSeconds)
+{
+  // These sensors deregister from FSensorManager and run on worker threads.
+  for (const auto& WeakLidar : ActiveLidars)
+  {
+    if (auto* Lidar = WeakLidar.Get())
+    {
+      Lidar->PrepareObservation(FrameSeconds);
+    }
+  }
+}
+
 void UCarlaLidarSubsystem::StartLidarSimulations(UWorld *World, [[maybe_unused]] float DeltaSeconds)
 {
   TRACE_CPUPROFILER_EVENT_SCOPE(UCarlaLidarSubsystem::StartLidarSimulations);
