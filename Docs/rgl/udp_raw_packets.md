@@ -119,7 +119,7 @@ rest of the LiDAR continues to operate normally.
 | `rgl_udp_enabled` | bool | `false` | UDP publish toggle |
 | `rgl_udp_source_ip` | string | `"0.0.0.0"` | Source IP |
 | `rgl_udp_dest_ip` | string | `""` | Destination IP. Required when `rgl_udp_enabled = true` |
-| `rgl_udp_dest_port` | int | `2368` | Destination port |
+| `rgl_udp_dest_port` | int | `2368` | Destination port, 1-65535 |
 | `rgl_udp_hesai_enable_udp_sequence` | bool | `false` | Add UDP sequence-number field |
 | `rgl_udp_hesai_blockage_detection` | bool | `false` | Up-close blockage detection (HesaiQT128C2X only) |
 | `rgl_udp_hesai_pandar_driver_compat` | bool | `false` | Pandar driver compatibility (HesaiPandarQT only) |
@@ -128,8 +128,12 @@ UDP publishing activates only when `rgl_udp_enabled = true` **and**
 `rgl_udp_dest_ip` is non-empty. With `rgl_udp_enabled = false` UDP stays
 off regardless of the other attributes. With `rgl_udp_enabled = true` and
 an empty `rgl_udp_dest_ip`, or a port outside 1-65535, UDP stays off and
-the server logs an error. The syntax of a non-empty address is not checked
-here; it goes to the UDP extension as it is.
+the server logs an error. In wall stamp mode (`-ros2-stamp-clock=wall`) a
+non-empty address with a port outside 1-65535 stops the run instead; an empty
+address only logs the error there too. The syntax of a non-empty address is not
+checked here; it goes to the UDP extension as it is. A lidar with
+`rgl_visibility_only = true` has no UDP output, so its destination is not
+checked.
 
 ## Smoke test
 

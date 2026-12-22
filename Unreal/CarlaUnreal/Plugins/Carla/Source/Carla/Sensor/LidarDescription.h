@@ -183,10 +183,10 @@ struct CARLA_API FLidarDescription
   /// Source IP address for UDP packets (default "0.0.0.0").
   FString UdpSourceIp;
 
-  /// Destination IP for UDP packets. Empty disables UDP regardless of UdpEnabled.
+  /// Destination IP for UDP packets. Empty: no UDP, and an error is logged if UdpEnabled is set.
   FString UdpDestIp;
 
-  /// Destination UDP port (default 2368, the Velodyne convention).
+  /// Destination UDP port, 1-65535 (default 2368, the Velodyne convention).
   int32 UdpDestPort = 2368;
 
   /// Hesai-specific: enable UDP sequence number field.

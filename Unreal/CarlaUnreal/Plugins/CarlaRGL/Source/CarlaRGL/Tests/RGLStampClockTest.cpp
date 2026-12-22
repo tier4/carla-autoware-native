@@ -531,6 +531,8 @@ bool FCreateSessionRefusesTest::RunTest(const FString& Parameters)
     AddExpectedErrorPlain(TEXT("refused in wall stamp mode"), EAutomationExpectedErrorFlags::Contains, 5);
     // Sim mode with the older library keeps today's warning.
     AddExpectedErrorPlain(TEXT("RGL_EXTENSION_UDP not present"), EAutomationExpectedErrorFlags::Contains, 1);
+    // Destinations that cannot be used: four in sim mode, the empty IP in wall stamp mode.
+    AddExpectedErrorPlain(TEXT("the destination is not usable"), EAutomationExpectedErrorFlags::Contains, 5);
 
     // An older library: the entry points resolved, by the loader's own resolution, from a real shared object that
     // has neither of them (the C library).
@@ -625,6 +627,58 @@ bool FCreateSessionRefusesTest::RunTest(const FString& Parameters)
         FRGLSessionHandle H = Backend.CreateSession(UdpConfig(47202), World);
         TestNotNull(TEXT("sim: session created"), H);
         if (H) Backend.DestroySession(H);
+    }
+
+    // Sim mode, the library as loaded: a destination that cannot be used is an error and gives no UDP node; the
+    // session itself is created. 65536 and 92537 must not reach the UDP extension (it sends to the low 16 bits).
+    {
+        struct FCase { const TCHAR* Ip; int32 Port; };
+        for (const FCase& C : {FCase{TEXT(""), 47206}, FCase{TEXT("127.0.0.1"), 0}, FCase{TEXT("127.0.0.1"), 65536},
+                               FCase{TEXT("127.0.0.1"), 92537}})
+        {
+            const FString What = FString::Printf(TEXT("sim, destination '%s':%d"), C.Ip, C.Port);
+            FRGLBackendImpl Backend;
+            FRGLSessionConfig Config = UdpConfig(C.Port);
+            Config.LidarDesc.UdpDestIp = C.Ip;
+            FRGLSessionHandle H = Backend.CreateSession(Config, World);
+            if (!TestNotNull(*(What + TEXT(": session created")), H)) continue;
+            TestFalse(*(What + TEXT(": no UDP output")), static_cast<FRGLSession*>(H)->bUdpActive);
+            TestNull(*(What + TEXT(": no UDP node")), static_cast<FRGLSession*>(H)->UdpPublishNode);
+            Backend.DestroySession(H);
+        }
+    }
+
+    // A visibility-only lidar has no UDP output, so its UDP attributes are not checked: no error for the empty IP.
+    {
+        FRGLBackendImpl Backend;
+        FRGLSessionConfig Config = UdpConfig(65536);
+        Config.LidarDesc.UdpDestIp = TEXT("");
+        Config.bVisibilityOnly = true;
+        FRGLSessionHandle H = Backend.CreateSession(Config, World);
+        if (TestNotNull(TEXT("visibility only: session created"), H))
+        {
+            TestFalse(TEXT("visibility only: no UDP output"), static_cast<FRGLSession*>(H)->bUdpActive);
+            Backend.DestroySession(H);
+        }
+    }
+
+    // Wall stamp mode with an empty IP: the error, no UDP node, and the run goes on (not fatal).
+    {
+        carla::ros2::StampClockRuntime Rt(WallConfig(Dir.Path), 26);
+        std::string Fatal;
+        Rt.SetFatalHandler([&](const std::string& Why) { Fatal = Why; });
+        FRGLBackendImpl Backend;
+        Backend.SetStampClock(&Rt, 1);
+        FRGLSessionConfig Config = UdpConfig(47207);
+        Config.LidarDesc.UdpDestIp = TEXT("");
+        FRGLSessionHandle H = Backend.CreateSession(Config, World);
+        TestTrue(*FString::Printf(TEXT("wall, empty IP: not fatal (%s)"), UTF8_TO_TCHAR(Fatal.c_str())), Fatal.empty());
+        if (TestNotNull(TEXT("wall, empty IP: session created"), H))
+        {
+            TestFalse(TEXT("wall, empty IP: no UDP output"), static_cast<FRGLSession*>(H)->bUdpActive);
+            Backend.DestroySession(H);
+        }
+        Backend.SetStampClock(nullptr, 0);
     }
 
     // The library as loaded must have the UDP extension with the offset and sequence range APIs for the rest.
