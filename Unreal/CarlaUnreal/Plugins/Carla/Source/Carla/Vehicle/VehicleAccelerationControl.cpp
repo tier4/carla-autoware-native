@@ -7,6 +7,9 @@
 
 #include "VehicleAccelerationControl.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
+#include "PBDRigidsSolver.h"
+#include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsProxy/SingleParticlePhysicsProxy.h"
 
 UVehicleAccelerationControl::UVehicleAccelerationControl()
 {
@@ -133,9 +136,26 @@ void UVehicleAccelerationControl::TickComponent(float DeltaTime, enum ELevelTick
   // TODO: Add gear-aware input (e.g. allow reverse when in reverse gear, keep forward-only in drive).
   ControlledForwardSpeed = FMath::Max(0.f, ControlledForwardSpeed);
 
-  const FVector CurrentVel = PrimitiveComponent->GetPhysicsLinearVelocity();
-  const FVector LateralVel = CurrentVel - FVector::DotProduct(CurrentVel, ForwardDir) * ForwardDir;
-  const FVector NewVel = (ControlledForwardSpeed * ForwardDir) + LateralVel;
-
-  PrimitiveComponent->SetPhysicsLinearVelocity(NewVel, false, "None");
+  // Replace only the forward speed, on the physics thread. A physics clock that runs
+  // independently of the game tick is ahead of the velocity read here: writing that
+  // whole vector back would undo the lateral motion the tires produced since then, and
+  // the vehicle would run straight on in a turn.
+  FBodyInstance* Body = PrimitiveComponent->GetBodyInstance();
+  Chaos::FSingleParticlePhysicsProxy* Proxy = Body ? Body->GetPhysicsActor() : nullptr;
+  Chaos::FPhysicsSolverBase* Solver = Proxy ? Proxy->GetSolverBase() : nullptr;
+  if (Solver == nullptr)
+  {
+    return;
+  }
+  const FVector LocalForward = Proxy->GetGameThreadAPI().R().UnrotateVector(ForwardDir);
+  const float Speed = ControlledForwardSpeed;
+  Solver->EnqueueCommandImmediate([Proxy, LocalForward, Speed]()
+  {
+    if (Chaos::FRigidBodyHandle_Internal* Rigid = Proxy->GetPhysicsThreadAPI())
+    {
+      const FVector Direction = Rigid->R().RotateVector(LocalForward);
+      const FVector Velocity = Rigid->V();
+      Rigid->SetV(Velocity + (Speed - FVector::DotProduct(Velocity, Direction)) * Direction);
+    }
+  });
 }
