@@ -21,26 +21,13 @@ struct AutowareObjectVisibilityTraits { using msg_type = msg::ObjectLidarVisibil
 
 namespace {
 
-/// "/perception/x" -> "rt/perception/x" (DDS topic of a ROS 2 topic).
-std::string ToDdsTopic(const std::string &ros_topic) {
-  if (ros_topic.empty()) {
-    return std::string{};
-  }
-  std::string dds_topic = "rt";
-  if (ros_topic.front() != '/') {
-    dds_topic += '/';
-  }
-  dds_topic += ros_topic;
-  return dds_topic;
-}
-
 template <typename Writer>
 bool InitWriter(std::unique_ptr<Writer> &writer, const std::string &ros_topic) {
   if (ros_topic.empty()) {
     return true;
   }
   writer = std::make_unique<Writer>();
-  if (!writer->Init(ToDdsTopic(ros_topic), QosProfile::ReliableVolatile())) {
+  if (!writer->Init(AutowareObjectsDdsTopic(ros_topic), QosProfile::ReliableVolatile())) {
     log_error("AutowareObjectsPublisher: failed to initialise the writer of", ros_topic);
     writer.reset();
     return false;
@@ -71,9 +58,12 @@ AutowareObjectsPublisher::AutowareObjectsPublisher(const AutowareObjectsTopics &
   : BasePublisher("rt/perception/object_recognition", "map"),
     _impl(std::make_shared<Impl>()),
     _topics(topics) {
-  InitWriter(_impl->detected, topics.detected_objects);
-  InitWriter(_impl->tracked, topics.ground_truth_objects);
-  InitWriter(_impl->visibility, topics.object_visibility);
+  for (const auto &name : DisableDuplicateTopics(_topics)) {
+    log_error("AutowareObjectsPublisher: topic", name, "is used by two outputs of different types; the second is off");
+  }
+  InitWriter(_impl->detected, _topics.detected_objects);
+  InitWriter(_impl->tracked, _topics.ground_truth_objects);
+  InitWriter(_impl->visibility, _topics.object_visibility);
 }
 
 AutowareObjectsPublisher::~AutowareObjectsPublisher() = default;

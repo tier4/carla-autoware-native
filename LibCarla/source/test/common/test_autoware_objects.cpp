@@ -11,8 +11,11 @@
 #include <carla/ros2/AutowareDetectionModel.h>
 #include <carla/ros2/AutowareMapTransform.h>
 #include <carla/ros2/AutowareObjects.h>
+#include <carla/ros2/AutowareObjectsTopics.h>
 
+#include <algorithm>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -309,6 +312,179 @@ TEST(autoware_objects_delay, releases_in_order_and_all_ready) {
   EXPECT_EQ(q.PopReady(0.5, 0.3).size(), 1u);
   q.Push(1.0, 4);
   EXPECT_EQ(q.PopReady(1.0, 0.0).size(), 1u);  // no delay: same tick
+}
+
+// ---------------------------------------------------------------------------
+// Sample schedule, stamps and topics
+// ---------------------------------------------------------------------------
+
+namespace {
+/// Drives a SampleSchedule as the sensor does: `lidars` LiDARs, each with at most
+/// one pending capture of a known frame time.
+struct ScheduleRun {
+  SampleSchedule schedule;
+  std::vector<std::optional<double>> pending;
+  std::vector<double> times;       // frame times sampled
+  std::vector<std::size_t> used;   // captures used by each sample
+
+  explicit ScheduleRun(std::size_t lidars, double period = 0.1) : pending(lidars) { schedule.SetPeriod(period); }
+
+  void Capture(std::size_t lidar, double frame_time, double now) {
+    pending[lidar] = frame_time;
+    schedule.NoteCapture(now);
+  }
+
+  void Step(double now) {
+    std::size_t n = 0u;
+    std::optional<double> newest;
+    for (const auto &p : pending) {
+      if (p) {
+        ++n;
+        newest = std::max(newest.value_or(*p), *p);
+      }
+    }
+    switch (schedule.Decide(now, pending.size(), n, newest)) {
+      case SampleSchedule::Action::Wait:
+        return;
+      case SampleSchedule::Action::CaptureFrame:
+        times.push_back(*newest);
+        used.push_back(n);
+        break;
+      case SampleSchedule::Action::CurrentFrame:
+        times.push_back(now);
+        used.push_back(0u);
+        break;
+    }
+    schedule.Sampled(times.back());
+    for (auto &p : pending) {
+      p.reset();
+    }
+  }
+};
+}  // namespace
+
+TEST(autoware_objects_schedule, rate_does_not_drift_with_the_fixed_step) {
+  for (const double step : {0.01, 0.03, 0.04, 0.05, 1.0 / 30.0, 0.1}) {
+    ScheduleRun run(0u);
+    for (int i = 0; i * step < 12.0 - 1.0e-6; ++i) {
+      run.Step(i * step);
+    }
+    EXPECT_NEAR(static_cast<double>(run.times.size()), 120.0, 1.0) << "step " << step;
+  }
+  // A step above the period: every frame once, no catching up.
+  ScheduleRun slow(0u);
+  for (int i = 0; i < 20; ++i) {
+    slow.Step(i * 0.25);
+  }
+  EXPECT_EQ(slow.times.size(), 20u);
+  // Period 0: every frame.
+  ScheduleRun every(0u, 0.0);
+  for (int i = 0; i < 20; ++i) {
+    every.Step(i * 0.05);
+    every.Step(i * 0.05);  // the same time again is no new sample
+  }
+  EXPECT_EQ(every.times.size(), 20u);
+}
+
+TEST(autoware_objects_schedule, waits_for_every_lidar) {
+  ScheduleRun run(2u);
+  for (int i = 1; i <= 200; ++i) {  // 20 Hz frames, both LiDARs at 10 Hz in different frames
+    const double t = i * 0.05;
+    run.Capture(i % 2, t, t);
+    run.Step(t);
+  }
+  ASSERT_GT(run.times.size(), 95u);
+  for (std::size_t i = 2u; i < run.used.size(); ++i) {
+    EXPECT_EQ(run.used[i], 2u) << i;
+  }
+}
+
+TEST(autoware_objects_schedule, a_lidar_that_stops_does_not_stop_the_other) {
+  ScheduleRun run(2u);
+  for (int i = 0; i <= 200; ++i) {
+    const double t = i * 0.05;
+    if (i % 2 == 0) {
+      run.Capture(0u, t, t);
+      if (t < 2.0) {
+        run.Capture(1u, t, t);
+      }
+    }
+    run.Step(t);
+  }
+  EXPECT_GE(run.times.size(), 98u);
+  EXPECT_EQ(run.used.back(), 1u);
+}
+
+// Regression: a capture from before the due time left pending when every LiDAR
+// stops kept the ground truth waiting for that capture's frame for ever.
+TEST(autoware_objects_schedule, sampling_survives_when_every_lidar_stops) {
+  ScheduleRun run(2u);
+  for (int i = 0; i <= 200; ++i) {
+    const double t = i * 0.05;
+    if (t < 1.01 && i % 2 == 0) {
+      run.Capture(0u, t, t);
+      run.Capture(1u, t, t);
+    }
+    if (i == 21) {
+      run.Capture(0u, t, t);  // 1.05 s: the next sample is due at 1.1 s
+    }
+    run.Step(t);
+  }
+  const auto after = std::count_if(run.times.begin(), run.times.end(), [](double t) { return t > 1.01; });
+  // 10 Hz once the LiDARs count as stalled, 1.5 periods apart before that.
+  EXPECT_GE(after, 85);
+  for (std::size_t i = 1u; i < run.times.size(); ++i) {
+    EXPECT_LE(run.times[i] - run.times[i - 1u], 0.15 + 1.0e-6);
+  }
+  EXPECT_EQ(run.used.back(), 0u);
+  // A LiDAR that comes back is used again.
+  for (int i = 201; i <= 240; ++i) {
+    const double t = i * 0.05;
+    if (i % 2 == 0) {
+      run.Capture(0u, t, t);
+      run.Capture(1u, t, t);
+    }
+    run.Step(t);
+  }
+  EXPECT_EQ(run.used.back(), 2u);
+}
+
+TEST(autoware_objects_schedule, a_capture_whose_frame_is_forgotten_is_dropped) {
+  SampleSchedule s;
+  s.SetPeriod(0.1);
+  s.Sampled(1.0);
+  s.NoteCapture(1.0);
+  EXPECT_EQ(s.Decide(1.1, 1u, 1u, std::nullopt), SampleSchedule::Action::Wait);
+  EXPECT_EQ(s.Decide(1.15, 1u, 1u, std::nullopt), SampleSchedule::Action::CurrentFrame);
+}
+
+TEST(autoware_objects_stamp, nanoseconds_carry) {
+  int32_t sec = 0;
+  uint32_t nsec = 0u;
+  SplitSeconds(0.9999999997, sec, nsec);
+  EXPECT_EQ(sec, 1);
+  EXPECT_EQ(nsec, 0u);
+  SplitSeconds(12.25, sec, nsec);
+  EXPECT_EQ(sec, 12);
+  EXPECT_EQ(nsec, 250000000u);
+}
+
+TEST(autoware_objects_topics, duplicates_are_disabled) {
+  using namespace carla::ros2;
+  AutowareObjectsTopics t{"/a", "/b", "/c"};
+  EXPECT_TRUE(DisableDuplicateTopics(t).empty());
+  EXPECT_EQ(t.detected_objects, "/a");
+  // The same DDS topic with and without the leading slash; ground truth wins.
+  AutowareObjectsTopics d{"objects", "/objects", "/visibility"};
+  const auto off = DisableDuplicateTopics(d);
+  ASSERT_EQ(off.size(), 1u);
+  EXPECT_EQ(off[0], "objects");
+  EXPECT_TRUE(d.detected_objects.empty());
+  EXPECT_EQ(d.ground_truth_objects, "/objects");
+  EXPECT_EQ(d.object_visibility, "/visibility");
+  // Outputs that are off do not collide with each other.
+  AutowareObjectsTopics off_topics{"", "", ""};
+  EXPECT_TRUE(DisableDuplicateTopics(off_topics).empty());
 }
 
 // ---------------------------------------------------------------------------

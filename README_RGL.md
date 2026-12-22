@@ -638,8 +638,9 @@ The WP non-Static queue is separate: `wp_pending` is its current job count and `
 
 An RGL lidar can count its returns per CARLA actor for a ground-truth sensor. Every RGL entity carries its CARLA
 actor's id (`rgl_entity_set_id`, set once when the entity is created). A lidar for which
-`IRGLBackend::SetObjectHitCounting` was called counts the points it emits, with its rays and its UDP and ROS 2
-outputs unchanged. A lidar spawned with `rgl_visibility_only=true` traces only a fixed subset of its rays, has no
+`IRGLBackend::SetObjectHitCounting` was called counts the points it emits, with its rays and output
+branches unchanged. While any lidar counts, the skeletal budget shared by all lidars grows, so in scenes with more than
+`rgl.SkeletalMesh.MaxEntities` vehicles and walkers every lidar can see more of them. A lidar spawned with `rgl_visibility_only=true` traces only a fixed subset of its rays, has no
 output and only counts. Details, semantics and validation: [Docs/rgl/object_hits.md](Docs/rgl/object_hits.md).
 
 | Setting | Default | Effect |

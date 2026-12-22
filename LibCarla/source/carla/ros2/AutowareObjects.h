@@ -7,7 +7,7 @@
 // tier4: engine-independent parts of sensor.other.autoware_objects (object
 // ground truth and simulated object detection for Autoware): classification,
 // object identity, kinematics from successive poses, LiDAR visibility
-// aggregation and the publishing delay queue.
+// aggregation, the sample schedule and the publishing delay queue.
 
 #pragma once
 
@@ -19,6 +19,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -537,6 +538,96 @@ inline ObjectVisibility AggregateVisibility(
   }
   return v;
 }
+
+/// Seconds since the episode start -> ROS stamp. Rounds to the nanosecond and
+/// carries into the seconds (0.9999999997 s is 1 s, not 0 s + 0 ns).
+inline void SplitSeconds(double seconds, int32_t &sec, uint32_t &nanosec) {
+  const int64_t total = std::llround(seconds * 1.0e9);
+  int64_t s = total / 1000000000ll;
+  int64_t ns = total % 1000000000ll;
+  if (ns < 0) {
+    ns += 1000000000ll;
+    --s;
+  }
+  sec = static_cast<int32_t>(s);
+  nanosec = static_cast<uint32_t>(ns);
+}
+
+// ===========================================================================
+// Sample schedule
+// ===========================================================================
+
+/// Decides at every simulation frame whether to take a sample, and of which
+/// frame.
+///
+/// Sample times follow a fixed grid (first sample + k * period): a frame that
+/// samples late does not push the following samples back, so the mean rate is
+/// 1 / period for any simulation step up to the period. Missed grid times are
+/// skipped, not made up for.
+///
+/// With LiDARs a sample waits until each of them has delivered a capture and
+/// is taken at the frame of the newest one. The wait is bounded: after 1.5
+/// periods the sample is taken with the captures there are, or of the current
+/// frame without any if none can be used (none pending, or only captures from
+/// before the due time). When no LiDAR has delivered anything for
+/// StallTimeout() the samples stop waiting until one delivers again. So the
+/// ground truth keeps coming whatever the LiDARs do.
+class SampleSchedule {
+public:
+  static constexpr double kEpsilon = 1.0e-4;
+
+  enum class Action : uint8_t {
+    Wait,          ///< no sample now; keep the pending captures
+    CaptureFrame,  ///< sample the frame of the newest pending capture, with the pending captures
+    CurrentFrame,  ///< sample the current frame, without captures (drop the pending ones)
+  };
+
+  void SetPeriod(double period) { _period = std::max(0.0, period); }
+
+  /// Whether a sample of time `t` would be due (and is newer than the last).
+  bool Due(double t) const {
+    return !_sampled || (t >= _next - kEpsilon && t > _last + 1.0e-9);
+  }
+
+  /// A LiDAR delivered a new capture at time `now`.
+  void NoteCapture(double now) { _last_capture = now; }
+
+  /// `lidars`: LiDARs expected to deliver; `pending`: how many of them have an
+  /// unused capture. `capture_time`: time of the frame of the newest pending
+  /// capture, nullopt if there is none or its frame is no longer known.
+  Action Decide(double now, std::size_t lidars, std::size_t pending, std::optional<double> capture_time) const {
+    if (lidars == 0u) {
+      return Due(now) ? Action::CurrentFrame : Action::Wait;
+    }
+    const double wait = std::max(_period, 0.05);
+    const bool timeout = !_sampled || now - _last >= 1.5 * wait - kEpsilon;
+    if (pending > 0u && capture_time && Due(*capture_time) && (pending >= lidars || timeout)) {
+      return Action::CaptureFrame;
+    }
+    const bool stalled = now - _last_capture >= StallTimeout();
+    return (timeout || stalled) && Due(now) ? Action::CurrentFrame : Action::Wait;
+  }
+
+  /// A sample of time `t` was taken.
+  void Sampled(double t) {
+    if (!_sampled || _period <= 0.0) {
+      _next = t + _period;
+    } else {
+      _next += _period * (std::floor((t - _next + kEpsilon) / _period) + 1.0);
+    }
+    _last = t;
+    _sampled = true;
+  }
+
+  double StallTimeout() const { return std::max(1.0, 3.0 * _period); }
+
+private:
+  double _period = 0.1;
+  double _next = 0.0;
+  double _last = 0.0;
+  double _last_capture = 0.0;
+  bool _sampled = false;
+};
 
 // ===========================================================================
 // Publishing delay

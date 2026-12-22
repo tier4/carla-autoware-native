@@ -517,10 +517,14 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
         TestNull(FString::Printf(TEXT("%s: ratio 0 rejected"), Timing), Bad);
         TestNull(FString::Printf(TEXT("%s: unknown sampling rejected"), Timing), BadS);
         if (!TestTrue(FString::Printf(TEXT("%s: sessions"), Timing), Full && Off && VisAll && VisLat && VisAz && VisCh)) return;
-        TestFalse(TEXT("invalid session cannot count"), Backend.SetObjectHitCounting(nullptr, true));
-        TestTrue(TEXT("enable counting"), Backend.SetObjectHitCounting(Full, true));
-        TestTrue(TEXT("already enabled"), Backend.SetObjectHitCounting(Full, true));
-        TestFalse(TEXT("visibility only always counts"), Backend.SetObjectHitCounting(VisAll, false));
+        // Two subscribers (two objects sensors on one ego) share the lidar.
+        const int32 A = 0, B = 0;
+        TestFalse(TEXT("invalid session cannot count"), Backend.SetObjectHitCounting(nullptr, &A, true));
+        TestFalse(TEXT("no subscriber"), Backend.SetObjectHitCounting(Full, nullptr, true));
+        TestTrue(TEXT("enable counting"), Backend.SetObjectHitCounting(Full, &A, true));
+        TestTrue(TEXT("already enabled"), Backend.SetObjectHitCounting(Full, &A, true));
+        TestTrue(TEXT("second subscriber"), Backend.SetObjectHitCounting(Full, &B, true));
+        TestFalse(TEXT("visibility only always counts"), Backend.SetObjectHitCounting(VisAll, &A, false));
 
         // The boxes in the scene whatever Update()'s once-per-frame guard decides inside Tick().
         SM.RegisterSensor(Full, SensorCm, 7000.f, T);
@@ -567,12 +571,23 @@ bool FObjectHitsSessionsTest::RunTest(const FString& Parameters)
         for (const FRGLObjectHits* H : {&HAll, &HLat, &HAz, &HCh}) bSameFrame &= H->Frame == HFull.Frame && H->SceneTimeSeconds == HFull.SceneTimeSeconds;
         TestTrue(FString::Printf(TEXT("%s: one frame, one scene time"), Timing), bSameFrame && FMath::IsNearlyEqual(HFull.SceneTimeSeconds, T));
 
+        // One of two subscribers leaves (twice: the second call is no other subscriber's): the session still counts.
+        TestTrue(TEXT("first subscriber leaves"), Backend.SetObjectHitCounting(Full, &A, false));
+        TestTrue(TEXT("leaving again changes nothing"), Backend.SetObjectHitCounting(Full, &A, false));
+        Backend.SetSimulationTime(T + 0.1);
+        SM.AllowUpdateThisFrame_ForTest();
+        Backend.Tick(Full, SensorTf, 0.1f, Angle[0], false, false);
+        FRGLObjectHits Still;
+        TestTrue(FString::Printf(TEXT("%s: the other subscriber still gets captures"), Timing),
+            Backend.GetObjectHits(Full, Still) && FMath::IsNearlyEqual(Still.SceneTimeSeconds, T + 0.1));
+
         // Counting off: the latest capture stays, a new tick adds none.
-        TestTrue(TEXT("disable counting"), Backend.SetObjectHitCounting(Full, false));
+        TestTrue(TEXT("disable counting"), Backend.SetObjectHitCounting(Full, &B, false));
+        Backend.SetSimulationTime(T + 0.2);
         SM.AllowUpdateThisFrame_ForTest();
         Backend.Tick(Full, SensorTf, 0.1f, Angle[0], false, false);
         FRGLObjectHits After;
-        TestTrue(FString::Printf(TEXT("%s: off keeps the latest"), Timing), Backend.GetObjectHits(Full, After) && SameHits(After, HFull) && After.Frame == HFull.Frame);
+        TestTrue(FString::Printf(TEXT("%s: off keeps the latest"), Timing), Backend.GetObjectHits(Full, After) && SameHits(After, Still) && After.SceneTimeSeconds == Still.SceneTimeSeconds);
         for (FRGLSessionHandle H : All) Backend.DestroySession(H);
     };
     RunCase(TEXT("firing"));

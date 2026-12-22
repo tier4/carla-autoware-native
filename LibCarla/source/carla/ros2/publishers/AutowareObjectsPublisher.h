@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "carla/ros2/AutowareObjectsTopics.h"
 #include "carla/ros2/publishers/BasePublisher.h"
 #include "carla/ros2/types/msg/DetectedObjects.h"
 #include "carla/ros2/types/msg/ObjectLidarVisibilityArray.h"
@@ -16,14 +17,6 @@
 
 namespace carla {
 namespace ros2 {
-
-/// tier4: topics of one sensor.other.autoware_objects. An empty topic name
-/// disables that output. Names are absolute ROS names ("/perception/...").
-struct AutowareObjectsTopics {
-  std::string detected_objects;
-  std::string ground_truth_objects;
-  std::string object_visibility;
-};
 
 /// tier4: object recognition outputs of sensor.other.autoware_objects:
 ///   detected objects      autoware_perception_msgs/DetectedObjects

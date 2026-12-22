@@ -50,7 +50,7 @@ The sensor publishes as soon as the server runs with `--ros2`. It does not depen
 |---|---|---|
 | `sample_period` | `0.1` | Seconds of simulation time between samples (10 Hz). `sensor_tick` is not used: the sensor looks at every frame. |
 | `publish_ground_truth_objects`, `publish_object_visibility`, `publish_detected_objects` | `true`, `true`, `false` | Turn each output on or off. |
-| `ground_truth_objects_topic`, `object_visibility_topic`, `detected_objects_topic` | see the table above | Topic names (absolute). |
+| `ground_truth_objects_topic`, `object_visibility_topic`, `detected_objects_topic` | see the table above | Topic names (absolute). The outputs have different types, so each needs a topic of its own: an output whose topic an earlier one uses (order: ground truth, visibility, detections) is turned off with an error. |
 | `range` | `300.0` | Objects whose box centre is within this 3D distance [m] of the sensor. |
 | `ground_truth_filter` | `range` | `range`: every object in range. `visible`: only objects with at least one LiDAR return (the scenario_simulator_v2 behaviour). |
 | `visibility_source` | `auto` | `auto`: count returns on the RGL lidars attached to the same ego. `none`: no LiDAR visibility (clairvoyant). |
@@ -165,6 +165,11 @@ other objects. Detected objects have `orientation_availability` `SIGN_UNKNOWN` (
   delivers its capture in the next frame, so the sample can be published one frame late, with its own
   stamp. A lidar that delivers nothing for 1.5 sample periods is left out of that sample
   (`lidars_counted` < `lidars_expected`; with no lidar at all the objects are `NO_CAPTURE`).
+- The ground truth does not stop when the lidars do: samples then come 1.5 periods apart, and at the
+  normal rate once no lidar has delivered for 1 s (or 3 periods, if longer), until one delivers again.
+- Sample times follow a fixed grid from the first sample. With a simulation step that does not divide
+  `sample_period`, the interval varies by up to a step but the mean rate is kept (step 0.04 s: 0.12 s
+  and 0.08 s, 10 Hz on average).
 
 ## Operating with and without simulated LiDARs
 

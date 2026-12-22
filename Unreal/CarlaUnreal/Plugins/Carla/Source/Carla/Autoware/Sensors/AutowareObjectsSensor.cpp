@@ -68,7 +68,6 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kCmToM = 0.01;
 /// Frames of object snapshots kept for LiDAR captures that arrive a frame late.
 constexpr int32 kSnapshotFrames = 8;
-constexpr double kSampleEpsilon = 1.0e-4;
 /// Pedestrian boxes are at least this long and wide (a walker's mesh box can be
 /// thinner than the space a walking person takes).
 constexpr double kMinPedestrianSize = 0.4;
@@ -154,8 +153,7 @@ struct FAutowareObjectsSensorState
   // Newest capture of each lidar not yet used by a sample.
   std::map<const ARGLLidar *, ao::LidarCapture> Pending;
   double NextLidarRefresh = -1.0;
-  double NextSampleTime = -1.0;
-  double LastSampleTime = -1.0;
+  ao::SampleSchedule Schedule;
   ao::DelayQueue<cmsg::DetectedObjects> DetectedQueue;
   ao::DelayQueue<FGroundTruthSample> GroundTruthQueue;
   TWeakObjectPtr<ACarlaWheeledVehicle> Ego;
@@ -205,6 +203,7 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   };
 
   S.SamplePeriod = FMath::Max(0.0, Double(TEXT("sample_period"), 0.1));
+  S.Schedule.SetPeriod(S.SamplePeriod);
   // Finite-difference velocities span at least this much history (negative:
   // the sample period), so a pose applied a frame late is not a velocity spike.
   const double Window = Double(TEXT("velocity_window"), -1.0);
@@ -223,6 +222,11 @@ void AAutowareObjectsSensor::Set(const FActorDescription &Description)
   {
     S.Topics.object_visibility = ToStd(Str(TEXT("object_visibility_topic"),
         TEXT("/perception/object_recognition/ground_truth/object_visibility")));
+  }
+  for (const std::string &Name : carla::ros2::DisableDuplicateTopics(S.Topics))
+  {
+    UE_LOG(LogCarla, Error, TEXT("autoware_objects: topic '%s' is configured for two outputs of different types; "
+        "only the first one (ground truth, visibility, detections) is published"), UTF8_TO_TCHAR(Name.c_str()));
   }
   if (S.Topics.ground_truth_objects.empty() && S.Topics.object_visibility.empty() && S.Topics.detected_objects.empty())
   {
@@ -327,7 +331,7 @@ void AAutowareObjectsSensor::EndPlay(const EEndPlayReason::Type EndPlayReason)
       {
         if (Source.bCountingEnabledHere && Source.Lidar.IsValid() && Source.Lidar->GetRGLSessionHandle() != nullptr)
         {
-          Backend->SetObjectHitCounting(Source.Lidar->GetRGLSessionHandle(), false);
+          Backend->SetObjectHitCounting(Source.Lidar->GetRGLSessionHandle(), this, false);
         }
       }
     }
@@ -554,7 +558,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       }
       if (!Known->bCountingEnabledHere && !Lidar->IsRglVisibilityOnly() && Lidar->GetRGLSessionHandle() != nullptr)
       {
-        Known->bCountingEnabledHere = Backend->SetObjectHitCounting(Lidar->GetRGLSessionHandle(), true);
+        Known->bCountingEnabledHere = Backend->SetObjectHitCounting(Lidar->GetRGLSessionHandle(), this, true);
       }
     }
   }
@@ -650,7 +654,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
     // Fit limbs only for frames that can be sampled. Keep the velocity
     // reference above fixed to the actor so a swinging arm cannot move it.
     FBox Bounds = Geometry->LocalBox;
-    if (Type == FCarlaActor::ActorType::Walker && Now + kSampleEpsilon >= S.NextSampleTime &&
+    if (Type == FCarlaActor::ActorType::Walker && S.Schedule.Due(Now) &&
         std::hypot(Map.x - EgoMap.x, Map.y - EgoMap.y) <= S.Range + Bounds.GetExtent().Size() * kCmToM)
     {
       FitWalkerBox(*Actor, Bounds);
@@ -724,6 +728,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
       }
       // Keep the newest capture when a lidar is faster than the sample period.
       S.Pending[Lidar] = std::move(C);
+      S.Schedule.NoteCapture(Now);
     }
     for (auto It = S.Pending.begin(); It != S.Pending.end();)
     {
@@ -737,47 +742,46 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
   // lidar has delivered one since the last sample (the lidars may capture in
   // different frames), at the frame of the latest of them, whose poses the
   // counts belong to (a lidar that captured a frame earlier counts the same
-  // actors). If some lidar has not delivered for 1.5 sample periods the sample
-  // goes ahead without it (lidars_counted < lidars_expected; objects get
+  // actors). The wait is bounded (SampleSchedule): a sample goes ahead without a
+  // lidar that does not deliver (lidars_counted < lidars_expected; objects get
   // NO_CAPTURE when no lidar delivered).
-  const FFrameSample *Snapshot = nullptr;
-  std::vector<ao::LidarCapture> Captures;
-  if (LidarCount > 0)
+  const FFrameSample *CaptureSnapshot = nullptr;
+  if (!S.Pending.empty())
   {
-    const bool bAll = static_cast<int32>(S.Pending.size()) >= LidarCount;
-    const bool bTimeout = S.LastSampleTime < 0.0 || Now - S.LastSampleTime >= 1.5 * FMath::Max(S.SamplePeriod, 0.05);
     uint64 Latest = 0u;
     for (const auto &KV : S.Pending)
     {
       Latest = std::max<uint64>(Latest, static_cast<uint64>(KV.second.frame));
     }
-    const uint64 Candidate = S.Pending.empty() ? Frame : Latest;
     const auto It = std::find_if(S.Snapshots.rbegin(), S.Snapshots.rend(),
-        [Candidate](const FFrameSample &F) { return F.Frame == Candidate; });
-    if ((bAll || bTimeout) && It != S.Snapshots.rend() && It->SimTime >= S.NextSampleTime - kSampleEpsilon)
-    {
-      Snapshot = &*It;
+        [Latest](const FFrameSample &F) { return F.Frame == Latest; });
+    CaptureSnapshot = It != S.Snapshots.rend() ? &*It : nullptr;
+  }
+  const FFrameSample *Snapshot = nullptr;
+  std::vector<ao::LidarCapture> Captures;
+  switch (S.Schedule.Decide(Now, static_cast<std::size_t>(LidarCount), S.Pending.size(),
+      CaptureSnapshot != nullptr ? std::optional<double>(CaptureSnapshot->SimTime) : std::nullopt))
+  {
+    case ao::SampleSchedule::Action::CaptureFrame:
+      Snapshot = CaptureSnapshot;
       for (auto &KV : S.Pending)
       {
         Captures.push_back(std::move(KV.second));
       }
       S.Pending.clear();
-    }
-    else if (bAll && It == S.Snapshots.rend())
-    {
+      break;
+    case ao::SampleSchedule::Action::CurrentFrame:
+      Snapshot = &S.Snapshots.back();
       S.Pending.clear();
-    }
-  }
-  else if (Now >= S.NextSampleTime - kSampleEpsilon)
-  {
-    Snapshot = &S.Snapshots.back();
+      break;
+    case ao::SampleSchedule::Action::Wait:
+      break;
   }
 
   if (Snapshot != nullptr)
   {
     ++S.SampleIndex;
-    S.LastSampleTime = Snapshot->SimTime;
-    S.NextSampleTime = Snapshot->SimTime + S.SamplePeriod;
+    S.Schedule.Sampled(Snapshot->SimTime);
 
     // Coverage of the RGL scene, to tell missing objects from occluded ones.
     TMap<uint32, FRGLActorCoverage> Coverage;
@@ -814,8 +818,7 @@ void AAutowareObjectsSensor::PostPhysTick(UWorld *World, ELevelTick TickType, fl
         {
           T = FMath::Max(T, C.scene_time);
         }
-        Visibility.capture_stamp.sec = static_cast<int32_t>(std::floor(T));
-        Visibility.capture_stamp.nanosec = static_cast<uint32_t>(std::llround((T - std::floor(T)) * 1.0e9) % 1000000000ll);
+        ao::SplitSeconds(T, Visibility.capture_stamp.sec, Visibility.capture_stamp.nanosec);
       }
       else
       {

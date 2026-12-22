@@ -97,6 +97,7 @@ struct FRGLSession
     bool bVisibilityOnly = false;              // Config.bVisibilityOnly: traces a ray subset, only counts (always)
     bool bCountObjectHits = false;             // CountYieldNode is attached and read back after each capture
     rgl_node_t CountYieldNode = nullptr;       // Yield(ENTITY_ID_I32), child of CompactNode
+    TSet<const void*> CountSubscribers;        // who asked for the counting (full-resolution sessions)
     bool bCountPending = false;                // a counted capture ran; its ids are not read back yet
     uint64 PendingFrame = 0;                   // GFrameCounter of that capture
     double PendingSceneTime = 0.0;             // simulation time of that frame (s)
@@ -161,8 +162,8 @@ public:
     virtual void SetAuditParent(FRGLSessionHandle Handle, AActor* RootParent) override;
 
     // tier4: object-level returns
-    virtual bool SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable) override;
-    virtual bool GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) const override;
+    virtual bool SetObjectHitCounting(FRGLSessionHandle Handle, const void* Subscriber, bool bEnable) override;
+    virtual bool GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) override;
     virtual void GetActorCoverage(UWorld* World, TMap<uint32, FRGLActorCoverage>& Out) const override;
     virtual bool GetSceneDiagnostics(UWorld* World, FRGLSceneDiagnostics& Out) const override;
     virtual void RequestSceneSync(UWorld* World) override;
@@ -189,9 +190,11 @@ private:
     void SetUpWallUdp(FRGLSession* Session, const FLidarDescription& Desc);
     /// Settles one session's capture in flight: recorded when its UDP node finished without error, otherwise
     /// counted as failed. Called before anything synchronizes that session's graph: by FlushUdpCaptures (before a
-    /// call that synchronizes all graphs), at the start of its Tick (its own node updates synchronize its graph)
-    /// and in DestroySession.
+    /// call that synchronizes all graphs), at the start of its Tick (its own node updates synchronize its graph),
+    /// in DestroySession, and before the object hit counting reads its graph back or changes it (SettleUdpCaptureNow).
     void SettleUdpCapture(FRGLSession* Session);
+    /// SettleUdpCapture, and takes the session off UdpPendingSessions.
+    void SettleUdpCaptureNow(FRGLSession* Session);
     void TraceUdp(const char* Step, int64_t A, int64_t B) const { if (UdpStampTrace) UdpStampTrace(Step, A, B); }
 
     /// Generate ray pattern transforms for the given session.

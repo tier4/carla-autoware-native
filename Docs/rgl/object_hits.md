@@ -37,17 +37,30 @@ follows a creation already does. Ids are never set per frame.
 
 ## Full-resolution counting
 
-`SetObjectHitCounting(Handle, true)` attaches a `Yield(ENTITY_ID_I32)` node to the session's existing
+`SetObjectHitCounting(Handle, Subscriber, true)` attaches a `Yield(ENTITY_ID_I32)` node to the session's existing
 `Compact(IS_HIT)` node. Its points are the ones the sensor emits, after its noise nodes, and the same as those the
-UDP and ROS 2 outputs carry. The rays, the outputs and their timing do not change. The only exception is a one-time
-re-validation of the graph when the branch is attached, which RGL triggers for any new node.
+UDP and ROS 2 outputs carry. The branch does not change the rays, the output branches or their timing, except for a
+one-time re-validation of the graph when it is attached, which RGL triggers for any new node.
 
-The call returns whether the requested state is active. If enabling fails, the objects sensor retries
-on its next lidar refresh. Visibility-only sessions always count and cannot be disabled.
+**The scene can change, though, for every lidar.** Counting raises the skeletal budget of the RGL scene, which all
+lidars share (see [Scene coverage](#scene-coverage-and-limits)). With more vehicles and walkers around than
+`rgl.SkeletalMesh.MaxEntities` (64), objects that were left out of the scene appear in it, so the point clouds, UDP
+packets and ROS 2 messages of all lidars, counting or not, can contain returns they did not have before, and every
+lidar frame costs more (see [Cost](#cost)). Up to 64 skeletal components nothing changes. Set
+`rgl.SkeletalMesh.MaxEntitiesWhenCounting` to 0 to keep the budget as it is without counting; objects over the budget
+are then reported as not in the scene.
+
+`Subscriber` identifies the caller. The session counts while at least one subscriber has it enabled, so two objects
+sensors on one ego do not switch each other off. If enabling fails, the objects sensor retries on its next lidar
+refresh. When the last subscriber leaves, the branch is removed; if it cannot be (an RGL library without
+`rgl_graph_node_remove_child`, or an RGL error), the call returns false and prints
+`rgl_object_hits_branch_kept sensor= reason=`: the branch still runs, unread. Visibility-only sessions always count and
+cannot be disabled.
 
 After each graph run the entity ids are read back (4 bytes per hit) and counted on the CPU. The readback is lazy: it
 happens at the session's next `Tick`, or in `GetObjectHits` if that is called first; `GetObjectHits` waits for the
-lidar's graph if that graph is still running.
+lidar's graph if that graph is still running. In wall stamp mode a UDP capture in flight is settled first, before the
+readback and before the branch is attached or removed, so that an error of the UDP node is recorded with its capture.
 
 The readback is independent of whether a client listens (`bNeedResults`). With counting off, the graph is the
 original one (checked byte for byte, see [Validation](#validation)).
@@ -120,6 +133,7 @@ The realized ratio is `RaysCast / RaysFullPattern`. Estimate a full-resolution c
   While a sensor counts (full-resolution counting or a visibility-only lidar), the budget grows so that every
   skeletal component of a CARLA actor within a counting sensor's range is included, up to
   `rgl.SkeletalMesh.MaxEntitiesWhenCounting` (256; Shipping: `-rgl-skeletal-mesh-max-entities-when-counting=`).
+  The raise applies to the scene of all lidars, and a value up to `rgl.SkeletalMesh.MaxEntities` turns it off.
   When even that is not enough, `rgl_skeletal_budget_capped needed= cap=` is printed once.
 * `GetActorCoverage` returns, per CARLA actor id, its entity count, whether it has skeletal components that belong in
   the scene (in scope and in some sensor's sphere, including those over budget, not readable yet or failed), and
@@ -157,7 +171,9 @@ GPU loads (indicative only):
 ## Calibration
 
 Visibility-only counts were compared with full-resolution counts of the same frames (12,739 object samples with at least
-one full-resolution return, 8 lidars, ratio 0.1). With `lattice`, the estimator `hits * RaysFullPattern / RaysCast` is
-unbiased (median absolute error 2.2 %), and an object with 1-4, 5-9, 10-19 or 20-49 full-resolution returns gets no
+one full-resolution return, 8 lidars, ratio 0.1). With `lattice`, the estimator `hits * RaysFullPattern / RaysCast` had
+a median absolute error of 2.2 % over these samples. The ray subset is fixed, so the estimate is not unbiased for a
+given object: one that falls between the selected channels and azimuth steps is underestimated, as far as to zero, in
+every capture while it stays there. An object with 1-4, 5-9, 10-19 or 20-49 full-resolution returns gets no
 lightweight return in 73 %, 44 %, 26 % and 4 % of the samples. `lattice` was better than `azimuth` and `channel` at
 every ratio. Use 0.2 when small or distant objects (pedestrians beyond about 40 m) matter.

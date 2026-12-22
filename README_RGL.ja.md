@@ -614,7 +614,9 @@ WP の非 Static queue は別である。`wp_pending` は現在の job 数、`wp
 
 RGL の LiDAR は、ground truth のセンサーのために、自分の点を CARLA の actor ごとに数えられる。RGL の entity には
 すべて、その CARLA の actor の id が付く (`rgl_entity_set_id`、entity を作るときに 1 回だけ設定する)。
-`IRGLBackend::SetObjectHitCounting` を呼んだ LiDAR は、自分が出す点を数える。レイと UDP・ROS 2 の出力は変わらない。
+`IRGLBackend::SetObjectHitCounting` を呼んだ LiDAR は、自分が出す点を数える。レイと出力の経路は変わらない。
+ただし、どれかの LiDAR が数えている間は、全 LiDAR に共通の skeletal の予算が増える。車両と歩行者が
+`rgl.SkeletalMesh.MaxEntities` を超えるシーンでは、どの LiDAR にも、それまで見えなかった物体が見えることがある。
 `rgl_visibility_only=true` でスポーンした LiDAR は、決まったレイの部分集合だけを追跡し、出力を持たず、数えるだけである。
 詳細・意味・検証: [Docs/rgl/object_hits.md](Docs/rgl/object_hits.md)。
 

@@ -455,6 +455,17 @@ void FRGLBackendImpl::SettleUdpCapture(FRGLSession* Session)
     TraceUdp("fail", static_cast<int64_t>(Capture.Record.capture_id), 0);
 }
 
+void FRGLBackendImpl::SettleUdpCaptureNow(FRGLSession* Session)
+{
+    if (!Session->bUdpPending)
+    {
+        return;
+    }
+    SettleUdpCapture(Session);
+    UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
+                             UdpPendingSessions.end());
+}
+
 void FRGLBackendImpl::FlushUdpCaptures()
 {
     const std::vector<FRGLSession*> Pending = std::move(UdpPendingSessions);
@@ -974,9 +985,7 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
 
     // Wall stamp mode: settle this session's capture in flight before its graph goes, and free its UDP name.
-    SettleUdpCapture(Session);
-    UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
-                             UdpPendingSessions.end());
+    SettleUdpCaptureNow(Session);
     if (Session->bUdpWallStamp)
     {
         const auto It = UdpWallNames.find(Session->UdpStampLidar);
@@ -1393,12 +1402,7 @@ FRGLTickResult FRGLBackendImpl::Tick(
     // 0. Wall stamp mode: settle this session's capture of an earlier run before its node updates below
     // synchronize its graph (the other sessions' captures are settled before any call that synchronizes all
     // graphs, e.g. the scene update; see SetStampClock).
-    if (Session->bUdpPending)
-    {
-        SettleUdpCapture(Session);
-        UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
-                                 UdpPendingSessions.end());
-    }
+    SettleUdpCaptureNow(Session);
 
     // 0b. tier4: object-level returns. The previous counted capture is read back before this run overwrites it.
     SettleObjectHits(Session);
@@ -1785,19 +1789,24 @@ int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 Total
     return Subset;
 }
 
-bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnable)
+bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, const void* Subscriber, bool bEnable)
 {
-    if (!Handle)
+    if (!Handle || !Subscriber)
     {
         return false;
     }
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
-    if (Session->bVisibilityOnly || bEnable == Session->bCountObjectHits)
+    if (Session->bVisibilityOnly)
     {
-        return bEnable == Session->bCountObjectHits;   // visibility-only sessions always count
+        return bEnable;   // visibility-only sessions always count
     }
     if (bEnable)
     {
+        if (Session->bCountObjectHits)
+        {
+            Session->CountSubscribers.Add(Subscriber);
+            return true;
+        }
         if (!RGLDynLoader::IsEntityIdApiAvailable())
         {
             static bool bReported = false;
@@ -1820,6 +1829,9 @@ bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
             const rgl_field_t CountField = RGL_FIELD_ENTITY_ID_I32;
             rgl_node_t Node = nullptr;
             RGL_CHECK_RETURN(rgl_node_points_yield(&Node, &CountField, 1), false);
+            // Attaching synchronizes the whole graph and drops its run: a UDP capture in flight is settled first, while
+            // its own result can still be asked for.
+            SettleUdpCaptureNow(Session);
             if (rgl_graph_node_add_child(Session->CompactNode, Node) != RGL_SUCCESS)
             {
                 const char* Err = nullptr;
@@ -1831,31 +1843,53 @@ bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, bool bEnabl
             }
             Session->CountYieldNode = Node;
         }
+        Session->CountSubscribers.Add(Subscriber);
         Session->bCountObjectHits = true;
+        return true;
     }
-    else
+
+    if (Session->CountSubscribers.Remove(Subscriber) == 0 || Session->CountSubscribers.Num() > 0)
     {
-        SettleObjectHits(Session);   // the last capture counted stays the latest
-        if (Session->CountYieldNode && RGLDynLoader::HasRemoveChild() &&
-            rgl_graph_node_remove_child(Session->CompactNode, Session->CountYieldNode) == RGL_SUCCESS)
+        return true;   // was not subscribed, or others still count
+    }
+    SettleUdpCaptureNow(Session);   // the removal synchronizes the graph (see above)
+    SettleObjectHits(Session);      // the last capture counted stays the latest
+    Session->bCountObjectHits = false;
+    Session->bCountPending = false;
+    if (!Session->CountYieldNode)
+    {
+        return true;
+    }
+    FString Reason = TEXT("missing_rgl_graph_node_remove_child");
+    if (RGLDynLoader::HasRemoveChild())
+    {
+        if (rgl_graph_node_remove_child(Session->CompactNode, Session->CountYieldNode) == RGL_SUCCESS)
         {
             rgl_graph_destroy(Session->CountYieldNode);
             Session->CountYieldNode = nullptr;
+            return true;
         }
-        // Without rgl_graph_node_remove_child the branch stays attached, unread.
-        Session->bCountObjectHits = false;
-        Session->bCountPending = false;
+        const char* Err = nullptr;
+        rgl_get_last_error_string(&Err);
+        Reason = Err ? FString(UTF8_TO_TCHAR(Err)) : FString(TEXT("unknown"));
     }
-    return true;
+    // The branch stays attached: it runs with every capture, unread, until the session goes or counts again.
+    RglBackendEmitLine(FString::Printf(TEXT("rgl_object_hits_branch_kept sensor=%s reason=%s"),
+        *Session->Config.SensorName, *Reason));
+    return false;
 }
 
-bool FRGLBackendImpl::GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out) const
+bool FRGLBackendImpl::GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out)
 {
     if (!Handle)
     {
         return false;
     }
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
+    if (Session->bCountPending)
+    {
+        SettleUdpCaptureNow(Session);   // first to wait for this graph, so it sees its own node's error
+    }
     SettleObjectHits(Session);   // a capture of this frame is read back now (waits for its graph if still running)
     if (!Session->LatestHits.bValid)
     {
