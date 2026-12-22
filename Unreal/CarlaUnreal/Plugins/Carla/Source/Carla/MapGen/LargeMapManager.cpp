@@ -1119,7 +1119,9 @@ void ALargeMapManager::DumpTilesTable() const
   for (auto& It : MapTiles)
   {
     const FCarlaMapTile& Tile = It.Value;
-    FileContent += FString::Printf(TEXT("  %ld\t%s\t%s\n"), It.Key, *Tile.Name, *Tile.Location.ToString());
+    FileContent += FString::Printf(
+        TEXT("  %llu\t%s\t%s\n"),
+        static_cast<unsigned long long>(It.Key), *Tile.Name, *Tile.Location.ToString());
   }
   FileContent += FString::Printf(TEXT("\nNum generated tiles: %d\n"), MapTiles.Num());
 

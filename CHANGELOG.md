@@ -266,6 +266,7 @@
 
 #### Build and packaging
 
+* **Unreal log formatting** — Match diagnostic format specifiers to pointer and integer argument types to avoid truncation on 64-bit platforms.
 * Fixed RclcppBridge loading without RGL's bundled ROS 2 runtime or during commandlets, preventing middleware conflicts and cook crashes.
 * Fixed Windows deployment to select one `Carla-*-Win64-Shipping.zip` from `Build/Release/Package` and reject missing or ambiguous packages.
 * Fixed `carla-pack add` dropping existing OpenDRIVE, traffic-light phase, navigation and Traffic Manager sidecars when re-adding an in-pack map without sidecar flags (#9987).
