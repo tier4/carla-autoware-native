@@ -142,7 +142,13 @@ def run():
     has_manager = any(a.get_actor_label() == MANAGER_LABEL for a in actors)
     spawned = 0
     if not has_manager:
-        cls = unreal.EditorAssetLibrary.load_blueprint_class(MANAGER_BP)
+        # In a commandlet the asset registry does not list plugin content, so
+        # load_blueprint_class() finds nothing there. Load the generated class
+        # by its object path first (same as bp_factory._load_parent_class()).
+        name = MANAGER_BP.rsplit("/", 1)[-1]
+        cls = unreal.load_class(None, "%s.%s_C" % (MANAGER_BP, name))
+        if cls is None:
+            cls = unreal.EditorAssetLibrary.load_blueprint_class(MANAGER_BP)
         if cls is None:
             unreal.log_error("[beacon_apply] missing class %s" % MANAGER_BP)
         else:
