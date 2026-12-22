@@ -6,6 +6,8 @@
 // TODO: Add gear-aware input (e.g. allow reverse when in reverse gear, keep forward-only in drive).
 
 #include "VehicleAccelerationControl.h"
+#include "Carla/Game/CarlaEpisode.h"
+#include "Carla/Game/CarlaStatics.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
 #include "PBDRigidsSolver.h"
 #include "PhysicsEngine/BodyInstance.h"
@@ -135,6 +137,19 @@ void UVehicleAccelerationControl::TickComponent(float DeltaTime, enum ELevelTick
   // Clamp to non-negative so we never go into reverse
   // TODO: Add gear-aware input (e.g. allow reverse when in reverse gear, keep forward-only in drive).
   ControlledForwardSpeed = FMath::Max(0.f, ControlledForwardSpeed);
+
+  // Preserve the original game-thread update unless this episode actually
+  // acquired an independent physics clock.
+  const UCarlaEpisode* Episode = UCarlaStatics::GetCurrentEpisode(GetWorld());
+  if (Episode == nullptr || !Episode->HasExternalTime())
+  {
+    const FVector CurrentVel = PrimitiveComponent->GetPhysicsLinearVelocity();
+    const FVector LateralVel = CurrentVel - FVector::DotProduct(CurrentVel, ForwardDir) * ForwardDir;
+    const FVector NewVel = (ControlledForwardSpeed * ForwardDir) + LateralVel;
+
+    PrimitiveComponent->SetPhysicsLinearVelocity(NewVel, false, "None");
+    return;
+  }
 
   // Replace only the forward speed, on the physics thread. A physics clock that runs
   // independently of the game tick is ahead of the velocity read here: writing that
