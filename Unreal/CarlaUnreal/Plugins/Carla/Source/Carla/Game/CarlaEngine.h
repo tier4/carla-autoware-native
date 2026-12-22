@@ -193,6 +193,7 @@ private:
   FWorldObserver WorldObserver;
 
   UCarlaEpisode *CurrentEpisode = nullptr;
+  TSharedPtr<class FExternalSimulationClock> ExternalClock;
 
   FEpisodeSettings CurrentSettings;
 

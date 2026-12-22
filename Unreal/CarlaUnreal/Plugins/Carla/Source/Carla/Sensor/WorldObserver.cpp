@@ -344,7 +344,11 @@ static carla::Buffer FWorldObserver_Serialize(
   Serializer::Header header;
   header.episode_id = Episode.GetId();
   header.platform_timestamp = FPlatformTime::Seconds();
-  header.delta_seconds = DeltaSeconds;
+  // World::ApplySettings checks this field against the configured game tick.
+  // Finite differences below use the actual interval between observed poses.
+  header.delta_seconds = Episode.HasExternalTime() && Episode.GetSettings().FixedDeltaSeconds.IsSet()
+      ? static_cast<float>(Episode.GetSettings().FixedDeltaSeconds.GetValue())
+      : DeltaSeconds;
   FIntVector MapOrigin = Episode.GetCurrentMapOrigin();
   FIntVector MapOriginInMeters = MapOrigin / 100;
   header.map_origin = carla::geom::Vector3DInt{ MapOriginInMeters.X, MapOriginInMeters.Y, MapOriginInMeters.Z };

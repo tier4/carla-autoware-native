@@ -349,6 +349,13 @@ void AInertialMeasurementUnitHighPrecision::RegisterSubstepCallback()
 
   // Owner vehicle root primitive -> physics proxy.
   AActor* Owner = GetOwner();
+  // An attached kit may contain non-physical base_link and sensor-kit actors.
+  if (GetEpisode().HasExternalTime() && GetAttachParentActor())
+  {
+    Owner = GetAttachParentActor();
+    while (Owner->GetAttachParentActor()) Owner = Owner->GetAttachParentActor();
+  }
+  PhysicsOwner = Owner;
   UPrimitiveComponent* Root = (Owner != nullptr)
       ? Cast<UPrimitiveComponent>(Owner->GetRootComponent()) : nullptr;
   FBodyInstance* BI = (Root != nullptr) ? Root->GetBodyInstance() : nullptr;
@@ -367,6 +374,9 @@ void AInertialMeasurementUnitHighPrecision::RegisterSubstepCallback()
 
 void AInertialMeasurementUnitHighPrecision::UnregisterSubstepCallback()
 {
+  DeferredSamples.Reset();
+  LastSampleNs = -1;
+  PhysicsOwner.Reset();
   if (SubstepCallback == nullptr) return;
   UWorld* World = GetWorld();
   FPhysScene_Chaos* Scene = (World != nullptr)
@@ -406,6 +416,8 @@ void AInertialMeasurementUnitHighPrecision::PublishSubstepSample(
     bool bSendToClient)
 {
   auto DataStream = GetDataStream(*this);
+  if (bSendToClient && LastSampleNs >= 0)
+    DataStream.SetTimestamp(GetEpisode().GetElapsedGameTime() - TimeOffsetSeconds);
 
 #if PLATFORM_LINUX
   if (RawSinkEntry)
@@ -545,7 +557,11 @@ void AInertialMeasurementUnitHighPrecision::StartRos2PacingOnce()
   // also when a late or new batch pulls releases forward.
   Ros2Pacer->SetMinGap(Config.mode == carla::ros2::ImuPacingConfig::Mode::Fixed
       ? std::min(Config.interval_s, 0.001) : 0.001);
-  Ros2Pacer->SetMaxPending(64u);
+  // A render stall can deliver more than one frame of solved data at once.
+  // Bound auto-mode backlog by two seconds at the configured sample rate.
+  const int32 Pending = GetEpisode().HasExternalTime() && ConfiguredMode == EIMUOutputMode::Auto
+      ? FMath::Clamp(FMath::CeilToInt(2.f * OutputRateHz), 64, 8192) : 64;
+  Ros2Pacer->SetMaxPending(static_cast<std::size_t>(Pending));
   Ros2Pacer->Start();
   UE_LOG(LogCarla, Log, TEXT("%s: ROS 2 publish paced (%s)"), *GetName(), *Text);
 }
@@ -662,13 +678,41 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
   }
 
   // Drain all substep samples accumulated since the last frame.
-  TArray<FIMUSubstepSample> Frame;
+  TArray<FIMUSubstepSample> Frame = MoveTemp(DeferredSamples);
   while (Chaos::TSimCallbackOutputHandle<FIMUSubstepOutput> Out =
              SubstepCallback->PopFutureOutputData_External())
   {
     Frame.Append(Out->Samples);
   }
 
+  // The solver can already be ahead of the scene view while we drain the queue.
+  const int64 FrameNs = FMath::RoundToInt64(GetEpisode().GetElapsedGameTime() * 1.e9);
+  const int32 Future = Frame.IndexOfByPredicate(
+      [FrameNs](const FIMUSubstepSample& Sample) { return Sample.SolvedNs > FrameNs; });
+  if (Future != INDEX_NONE)
+  {
+    DeferredSamples.Append(Frame.GetData() + Future, Frame.Num() - Future);
+    Frame.SetNum(Future);
+    if (Frame.IsEmpty()) return;
+  }
+  // In auto mode, select actual solved samples at the requested output rate.
+  // Explicit substep mode retains every solve. Never synthesize a sample in the future.
+  if (!Frame.IsEmpty() && Frame[0].SolvedNs >= 0 &&
+      ConfiguredMode == EIMUOutputMode::Auto && OutputRateHz > 0.0f)
+  {
+    const int64 Period = FMath::Max<int64>(1, FMath::RoundToInt64(1.e9 / OutputRateHz));
+    int32 Count = 0;
+    for (auto& Sample : Frame)
+    {
+      if (LastSampleNs < 0 && Sample.SolvedNs % Period >= FMath::RoundToInt64(Sample.Dt * 1.e9)) continue;
+      if (LastSampleNs >= 0 && Sample.SolvedNs / Period <= LastSampleNs / Period) continue;
+      if (LastSampleNs >= 0) Sample.Dt = float(double(Sample.SolvedNs - LastSampleNs) * 1.e-9);
+      LastSampleNs = Sample.SolvedNs;
+      Frame[Count++] = Sample;
+    }
+    Frame.SetNum(Count);
+    if (Frame.IsEmpty()) return;
+  }
   const int32 N = Frame.Num();
 
   // No samples this frame (e.g. first frame before the physics thread has fired,
@@ -678,6 +722,7 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
   // the base NaN/IsFinite guard will re-seed on the next valid call.
   if (N == 0)
   {
+    if (GetEpisode().HasExternalTime()) return;
     // The next substep sample must not be differenced against a rotation or
     // positions from before this gap (it would be divided by one substep dt).
     ResetSubstepHistory();
@@ -688,7 +733,10 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
   // Capture the mount (sensor relative to the vehicle body) once.
   if (!bMountCaptured)
   {
-    const FTransform Rel = GetRootComponent()->GetRelativeTransform(); // parent = vehicle
+    if (!PhysicsOwner.IsValid()) return;
+    const FTransform Rel = GetEpisode().HasExternalTime()
+        ? GetActorTransform().GetRelativeTransform(PhysicsOwner->GetActorTransform())
+        : GetRootComponent()->GetRelativeTransform();
     MountRelRot = Rel.GetRotation();
     MountOffsetLocal = Rel.GetLocation();
     bMountCaptured = true;
@@ -763,7 +811,8 @@ void AInertialMeasurementUnitHighPrecision::PostPhysTickSamples(
 
     // Per-substep timestamp: use accumulated suffix dt for accuracy with
     // non-uniform substep sizes (robust to variable substep dt).
-    PublishSubstepSample(SuffixDt[k], Accel, Gyro, Compass, k == N - 1);
+    const double Offset = S.SolvedNs >= 0 ? double(FrameNs - S.SolvedNs) * 1.e-9 : SuffixDt[k];
+    PublishSubstepSample(Offset, Accel, Gyro, Compass, k == N - 1);
 
     // Advance integration state.
     PrevImuRot = ImuRot;

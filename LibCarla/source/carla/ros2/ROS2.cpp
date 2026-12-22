@@ -158,6 +158,13 @@ void ROS2::SetFrame(uint64_t frame) {
 }
 
 void ROS2::SetTimestamp(double timestamp) {
+  if (_external_clock) {
+    RosStamp frame;
+    if (SplitStampNs(SimTimeNs(timestamp), &frame)) {
+      SetFrameStamp(Stamp{frame.seconds, frame.nanoseconds});
+    }
+    return;
+  }
   // Sim mode: the conversion this function has always used.
   const RosStamp sim = SimStampFromSeconds(timestamp);
   SetFrameStamp(Stamp{sim.seconds, sim.nanoseconds});
@@ -225,6 +232,15 @@ bool ROS2::ResolveImuStamp(
     frame = _stamp;
   }
   if (!stamp_clock) {
+    if (_external_clock) {
+      const int64_t frame_ns = static_cast<int64_t>(frame.seconds) * 1000000000 + frame.nanoseconds;
+      RosStamp sample;
+      if (!SplitStampNs(std::max<int64_t>(0, frame_ns - SimTimeNs(time_offset_seconds)), &sample)) {
+        return false;
+      }
+      stamp = Stamp{sample.seconds, sample.nanoseconds};
+      return true;
+    }
     // Sim mode: the double path, clamped at 0, exactly as before.
     const RosStamp sim = SimImuStamp(RosStamp{frame.seconds, frame.nanoseconds}, time_offset_seconds);
     stamp = Stamp{sim.seconds, sim.nanoseconds};
@@ -256,6 +272,11 @@ bool ROS2::RefuseAsyncOutput(const char *what) const {
   stamp_clock->RaiseFatal(std::string(what) +
       " ROS 2 output is asynchronous and not supported with -ros2-stamp-clock=wall");
   return true;
+}
+
+void ROS2::SetExternalClock(bool active) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  _external_clock = active;
 }
 
 bool ROS2::SetFrameStamp(const Stamp &stamp) {
@@ -706,11 +727,17 @@ void ROS2::ProcessDataFromCamera(
     const carla::geom::Transform sensor_transform,
     int W, int H, float Fov,
     const carla::SharedBufferView buffer,
-    void *actor) {
+    void *actor, double capture_seconds) {
   if (RefuseAsyncOutput("camera")) {
     return;
   }
-  const Stamp stamp = GetStamp();
+  // GPU readback may finish several frames later. Keep the pose and its capture time together.
+  Stamp stamp = GetStamp();
+  if (_external_clock && capture_seconds >= 0.) {
+    RosStamp capture;
+    if (!SplitStampNs(SimTimeNs(capture_seconds), &capture)) return;
+    stamp = Stamp{capture.seconds, capture.nanoseconds};
+  }
   // Image dimensions + FOV are now read straight from ImageSerializer's
   // per-frame header inside the camera publisher's WriteCameraInfo call;
   // the W/H/Fov arguments survive for ABI compatibility with the
@@ -1289,6 +1316,7 @@ void ROS2::Shutdown() {
   _autoware_vehicles.clear();
   _autoware_status_publishers.clear();
   _autoware_localization_publishers.clear();
+  _external_clock = false;
   _clock_publisher.reset();
   _stamp_clock.reset();
   _wall_stamps = false;

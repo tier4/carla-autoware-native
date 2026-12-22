@@ -105,6 +105,9 @@ private:
   // ---- Substep callback wiring ----
 
   FIMUSubstepCallback* SubstepCallback = nullptr;
+  TArray<FIMUSubstepSample> DeferredSamples;
+  int64 LastSampleNs = -1;
+  TWeakObjectPtr<AActor> PhysicsOwner;
   Chaos::FSingleParticlePhysicsProxy* VehicleProxy = nullptr;
 
   void RegisterSubstepCallback();
@@ -116,7 +119,7 @@ private:
   /// a valid proxy is available, otherwise falls back to upsample.
   EIMUOutputMode ConfiguredMode = EIMUOutputMode::Auto;
 
-  /// Target publish rate in Hz for the upsample (ZOH) path.
+  /// Target rate for upsampling and auto sampling on an independent physics timeline.
   float OutputRateHz = 200.0f;
 
   // ---- Mount (sensor relative to vehicle body), captured once ----

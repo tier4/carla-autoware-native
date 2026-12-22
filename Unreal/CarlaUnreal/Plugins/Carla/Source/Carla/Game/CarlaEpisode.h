@@ -138,6 +138,8 @@ public:
   }
 
   /// Game seconds since the start of this episode.
+  bool HasExternalTime() const { return bExternalTime; }
+
   double GetElapsedGameTime() const
   {
     return ElapsedGameTime;
@@ -490,6 +492,7 @@ private:
   double ElapsedGameTime = 0.0;
 
   // visual time (used by clounds and other FX that need to be deterministic)
+  bool bExternalTime = false;
   double VisualGameTime = 0.0;
 
   UPROPERTY(VisibleAnywhere)

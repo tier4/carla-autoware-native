@@ -23,6 +23,7 @@
 /// IMU math is done on the game thread; nothing here touches CARLA sensor state.
 struct FIMUSubstepSample
 {
+  int64 SolvedNs = -1;  // Optional exact end-of-step time from the physics thread.
   FVector PosP = FVector::ZeroVector;   // GetP() (solved position)
   FQuat   RotQ = FQuat::Identity;       // GetQ() (solved rotation)
   float   Dt = 0.0f;                    // substep dt (seconds)

@@ -6,7 +6,9 @@
 
 #include "Carla/Sensor/SensorFactory.h"
 #include "Carla.h"
+#include "Carla/Sensor/ExternalSensor.h"
 #include "Carla/Game/CarlaGameInstance.h"
+#include "Carla/Game/CarlaEpisode.h"
 #include "Carla/Game/CarlaStatics.h"
 #include "Carla/Sensor/Sensor.h"
 #include "Carla/Sensor/SceneCaptureSensor.h"
@@ -142,7 +144,33 @@ private:
 
 TArray<FActorDefinition> ASensorFactory::GetDefinitions()
 {
-  return FSensorDefinitionGatherer::GetSensorDefinitions();
+  auto Definitions = FSensorDefinitionGatherer::GetSensorDefinitions();
+#if CARLA_HAS_SENSOR_PROVIDERS
+  // Templates supply attribute schemas. Never renumber SensorRegistry.
+  ExternalProviders.Reset();
+  const int32 NativeCount = Definitions.Num();
+  for (auto* Provider : ExternalSensors::Providers())
+  {
+    for (const auto& Type : Provider->SensorTypes())
+    {
+      const int32 Source = Definitions.IndexOfByPredicate(
+          [&](const FActorDefinition& D) { return D.Id == Type.TemplateId; });
+      if (Source == INDEX_NONE || Source >= NativeCount || Type.Id.IsEmpty() ||
+          Definitions.ContainsByPredicate([&](const FActorDefinition& D) { return D.Id == Type.Id; }))
+      {
+        UE_LOG(LogCarla, Error, TEXT("Invalid external sensor definition %s"), *Type.Id);
+        continue;
+      }
+      FActorDefinition Alias = Definitions[Source];
+      Alias.Id = Type.Id;
+      Alias.Class = AExternalSensor::StaticClass();
+      Alias.Tags = Type.Id.Replace(TEXT("."), TEXT(","));
+      ExternalProviders.Add(Type.Id, Provider);
+      Definitions.Add(MoveTemp(Alias));
+    }
+  }
+#endif
+  return Definitions;
 }
 
 FActorSpawnResult ASensorFactory::SpawnActor(
@@ -179,6 +207,31 @@ FActorSpawnResult ASensorFactory::SpawnActor(
     check(Episode != nullptr);
 
     Sensor->SetEpisode(*Episode);
+#if CARLA_HAS_SENSOR_PROVIDERS
+    if (auto* Provider = ExternalProviders.FindRef(Description.Id))
+    {
+      if (!ExternalSensors::Providers().Contains(Provider))
+      {
+        UE_LOG(LogCarla, Error, TEXT("Provider unavailable for %s"), *Description.Id);
+        Sensor->Destroy();
+        return {};
+      }
+
+      TMap<FString, FString> Attributes;
+      for (const auto& Pair : Description.Variations)
+        Attributes.Add(Pair.Key, Pair.Value.Value);
+      FString Error;
+      auto* External = CastChecked<AExternalSensor>(Sensor);
+      External->ExternalSession = Provider->Open(Description.Id, Sensor, Attributes,
+          Episode->GetStampClock() != nullptr, Error);
+      if (!External->ExternalSession)
+      {
+        UE_LOG(LogCarla, Error, TEXT("Cannot open %s: %s"), *Description.Id, *Error);
+        Sensor->Destroy();
+        return {};
+      }
+    }
+#endif
     Sensor->Set(Description);
     Sensor->SetDataStream(GameInstance->GetServer().OpenStream());
     // ASceneCaptureSensor * SceneCaptureSensor = Cast<ASceneCaptureSensor>(Sensor);
