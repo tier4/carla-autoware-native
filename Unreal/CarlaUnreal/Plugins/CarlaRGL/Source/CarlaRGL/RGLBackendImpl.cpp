@@ -667,14 +667,25 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // ============================================================================
     // (Optional) UDP Raw Packet publishing branch — AWSIM LidarUdpPublisher port
     // ============================================================================
-    const bool bUdpRequested = Desc.UdpEnabled && !Desc.UdpDestIp.IsEmpty() && !bVisibility;
+    const bool bUdpRequested = Desc.UdpEnabled && !bVisibility;
     // Wall stamp mode: everything the packets need is checked first; anything missing is fatal for the run
-    // (instead of the warnings below that disable the UDP output).
-    const bool bUdpWall = bUdpRequested && StampClock != nullptr;
+    // (instead of the messages below that disable the UDP output). The exception is an empty destination IP: as
+    // before, the run goes on without this lidar's UDP output, with the error below in either mode.
+    const bool bUdpWall = bUdpRequested && !Desc.UdpDestIp.IsEmpty() && StampClock != nullptr;
 
     if (bUdpWall && RefuseWallUdp(Desc))
     {
         // Logged and fatal; no UDP node.
+    }
+    else if (bUdpRequested
+             && (Desc.UdpDestIp.IsEmpty() || Desc.UdpDestPort <= 0 || Desc.UdpDestPort > 65535))
+    {
+        // A port above 65535 must not reach the UDP extension: it would send to the low 16 bits.
+        UE_LOG(LogTemp, Error,
+            TEXT("RGLBackendImpl: UDP publishing requested but the destination is not usable "
+                 "(rgl_udp_dest_ip '%s', rgl_udp_dest_port %d; needs an IP and a port in 1-65535). "
+                 "Skipping UDP node."),
+            *Desc.UdpDestIp, Desc.UdpDestPort);
     }
     else if (bUdpRequested)
     {
