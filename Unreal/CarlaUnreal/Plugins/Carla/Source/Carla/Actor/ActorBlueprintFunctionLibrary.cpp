@@ -1932,6 +1932,23 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
     RglUdpHesaiPandarDriver.RecommendedValues = { TEXT("false") };
     RglUdpHesaiPandarDriver.bRestrictToRecommended = false;
 
+    // tier4: visibility-only lidar (object-level returns on a subset of the rays, no point cloud output).
+    FActorVariation RglVisibilityOnly;
+    RglVisibilityOnly.Id = TEXT("rgl_visibility_only");
+    RglVisibilityOnly.Type = EActorAttributeType::Bool;
+    RglVisibilityOnly.RecommendedValues = { TEXT("false") };
+    RglVisibilityOnly.bRestrictToRecommended = false;
+    FActorVariation RglVisibilityRayRatio;
+    RglVisibilityRayRatio.Id = TEXT("rgl_visibility_ray_ratio");
+    RglVisibilityRayRatio.Type = EActorAttributeType::Float;
+    RglVisibilityRayRatio.RecommendedValues = { TEXT("0.1") };
+    RglVisibilityRayRatio.bRestrictToRecommended = false;
+    FActorVariation RglVisibilitySampling;
+    RglVisibilitySampling.Id = TEXT("rgl_visibility_sampling");
+    RglVisibilitySampling.Type = EActorAttributeType::String;
+    RglVisibilitySampling.RecommendedValues = { TEXT("lattice"), TEXT("azimuth"), TEXT("channel") };
+    RglVisibilitySampling.bRestrictToRecommended = true;
+
     Definition.Variations.Append({
       Channels,
       Range,
@@ -1987,7 +2004,10 @@ void UActorBlueprintFunctionLibrary::MakeLidarDefinition(
       RglUdpDestPort,
       RglUdpHesaiUdpSequence,
       RglUdpHesaiBlockage,
-      RglUdpHesaiPandarDriver});
+      RglUdpHesaiPandarDriver,
+      RglVisibilityOnly,
+      RglVisibilityRayRatio,
+      RglVisibilitySampling});
   }
   else
   {
@@ -2078,6 +2098,75 @@ FActorDefinition UActorBlueprintFunctionLibrary::MakeVehicleStatusDefinition()
       Variation.RecommendedValues = {FCString::Strcmp(Name, TEXT("map_to_carla_scale")) == 0 ? TEXT("1.0") : TEXT("0.0")};
       Variation.bRestrictToRecommended = false;
       Definition.Variations.Emplace(Variation);
+    }
+  }
+
+  bool Success = CheckActorDefinition(Definition);
+  check(Success);
+  return Definition;
+}
+
+// tier4: object ground truth and simulated detection for Autoware (see
+// AAutowareObjectsSensor and Docs/autoware_objects.md for the meaning of each
+// attribute). Defaults keep every output but the ground truth off.
+FActorDefinition UActorBlueprintFunctionLibrary::MakeAutowareObjectsDefinition()
+{
+  FActorDefinition Definition;
+  FillIdAndTags(Definition, TEXT("sensor"), TEXT("other"), TEXT("autoware_objects"));
+  AddVariationsForSensor(Definition);
+
+  const auto Add = [&Definition](const TCHAR *Id, EActorAttributeType Type, const TCHAR *Default)
+  {
+    FActorVariation Variation;
+    Variation.Id = Id;
+    Variation.Type = Type;
+    Variation.RecommendedValues = {Default};
+    Variation.bRestrictToRecommended = false;
+    Definition.Variations.Emplace(Variation);
+  };
+  using T = EActorAttributeType;
+  // Sampling and outputs.
+  Add(TEXT("sample_period"), T::Float, TEXT("0.1"));
+  Add(TEXT("publish_ground_truth_objects"), T::Bool, TEXT("true"));
+  Add(TEXT("publish_detected_objects"), T::Bool, TEXT("false"));
+  Add(TEXT("publish_object_visibility"), T::Bool, TEXT("true"));
+  Add(TEXT("ground_truth_objects_topic"), T::String, TEXT("/perception/object_recognition/ground_truth/objects"));
+  Add(TEXT("detected_objects_topic"), T::String, TEXT("/perception/object_recognition/detection/objects"));
+  Add(TEXT("object_visibility_topic"), T::String, TEXT("/perception/object_recognition/ground_truth/object_visibility"));
+  // Which objects.
+  Add(TEXT("range"), T::Float, TEXT("300.0"));
+  Add(TEXT("ground_truth_filter"), T::String, TEXT("range"));
+  Add(TEXT("visibility_source"), T::String, TEXT("auto"));
+  Add(TEXT("request_scene_sync"), T::Bool, TEXT("true"));
+  Add(TEXT("classification_overrides"), T::String, TEXT(""));
+  Add(TEXT("uuid_source"), T::String, TEXT("actor_id"));
+  Add(TEXT("velocity_source"), T::String, TEXT("auto"));
+  Add(TEXT("velocity_window"), T::Float, TEXT("-1.0"));
+  // Simulated detection.
+  Add(TEXT("detection_model"), T::String, TEXT("passthrough"));
+  Add(TEXT("detection_model_file"), T::String, TEXT(""));
+  Add(TEXT("detection_min_points"), T::Float, TEXT("1.0"));
+  Add(TEXT("detection_points_scale"), T::Float, TEXT("1.0"));
+  Add(TEXT("detection_unknown_visibility"), T::String, TEXT("assume_visible"));
+  Add(TEXT("detection_persistence"), T::String, TEXT("model"));
+  Add(TEXT("detection_position_stddev"), T::Float, TEXT("0.0"));
+  Add(TEXT("detection_missing_probability"), T::Float, TEXT("0.0"));
+  Add(TEXT("detection_publishing_delay"), T::Float, TEXT("0.0"));
+  Add(TEXT("ground_truth_publishing_delay"), T::Float, TEXT("0.0"));
+  Add(TEXT("noise_seed"), T::Int, TEXT("0"));
+  // CARLA world -> Autoware map: the same attributes, names and meaning as
+  // sensor.other.vehicle_status (sensorless localization).
+  {
+    const TCHAR *Names[] = {
+        TEXT("reference_map_x"), TEXT("reference_map_y"), TEXT("reference_map_z"),
+        TEXT("reference_map_yaw_rad"), TEXT("reference_carla_base_x"),
+        TEXT("reference_carla_base_y"), TEXT("reference_carla_base_z"),
+        TEXT("reference_carla_base_yaw_rad"), TEXT("map_to_carla_scale"),
+        TEXT("map_to_carla_xy_yaw_rad"), TEXT("map_to_carla_yaw_rad"),
+    };
+    for (const TCHAR *Name : Names)
+    {
+      Add(Name, T::Float, FCString::Strcmp(Name, TEXT("map_to_carla_scale")) == 0 ? TEXT("1.0") : TEXT("0.0"));
     }
   }
 
@@ -3242,6 +3331,13 @@ void UActorBlueprintFunctionLibrary::SetLidar(
       "rgl_udp_hesai_blockage_detection", Description.Variations, false);
   Lidar.UdpHesaiPandarDriverCompat = RetrieveActorAttributeToBool(
       "rgl_udp_hesai_pandar_driver_compat", Description.Variations, false);
+  // tier4: visibility-only lidar (validated when its RGL session is created)
+  Lidar.RglVisibilityOnly = RetrieveActorAttributeToBool(
+      "rgl_visibility_only", Description.Variations, false);
+  Lidar.RglVisibilityRayRatio = RetrieveActorAttributeToFloat(
+      "rgl_visibility_ray_ratio", Description.Variations, 0.1f);
+  Lidar.RglVisibilitySampling = RetrieveActorAttributeToString(
+      "rgl_visibility_sampling", Description.Variations, TEXT("lattice"));
 }
 
 void UActorBlueprintFunctionLibrary::SetGnss(

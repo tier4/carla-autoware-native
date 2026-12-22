@@ -29,6 +29,7 @@
 #include "Components/LightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/StaticMesh.h"
 #include "UObject/UnrealType.h"
 #include "MovementComponents/DefaultMovementComponent.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -686,6 +687,36 @@ FTransform ACarlaWheeledVehicle::GetVehicleBoundingBoxTransform() const
 FVector ACarlaWheeledVehicle::GetVehicleBoundingBoxExtent() const
 {
   return VehicleBounds->GetScaledBoxExtent();
+}
+
+FBox ACarlaWheeledVehicle::GetClosedVehicleCuboid() const
+{
+  const FVector Half = VehicleBounds->GetUnscaledBoxExtent();
+  FBox Box = FBox(-Half, Half).TransformBy(VehicleBounds->GetRelativeTransform());
+
+  // Mirrors often belong to the front door mesh. Resolve each part relative
+  // to the closed door even if it was already open when the sensor spawned.
+  TInlineComponentArray<UStaticMeshComponent *> Parts(this);
+  for (UStaticMeshComponent *Part : Parts)
+  {
+    const UStaticMesh *Mesh = Part->GetStaticMesh();
+    if (!Mesh || !Part->IsRegistered() || !Part->IsVisible())
+    {
+      continue;
+    }
+    const FTransform World = Part->GetComponentTransform();
+    FTransform Local = World.GetRelativeTransform(GetActorTransform());
+    for (USceneComponent *Parent = Part; Parent && Parent != GetRootComponent(); Parent = Parent->GetAttachParent())
+    {
+      if (const FTransform *Closed = DoorComponentsTransform.Find(Cast<UPrimitiveComponent>(Parent)))
+      {
+        Local = World.GetRelativeTransform(Parent->GetComponentTransform()) * *Closed;
+        break;
+      }
+    }
+    Box += Mesh->GetBoundingBox().TransformBy(Local);
+  }
+  return Box;
 }
 
 float ACarlaWheeledVehicle::GetMaximumSteerAngle() const

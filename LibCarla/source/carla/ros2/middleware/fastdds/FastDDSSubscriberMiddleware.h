@@ -154,6 +154,13 @@ class FastDDSSubscriberMiddleware
       log_error("FastDDSSubscriberMiddleware: Failed to create Topic");
       return false;
     }
+    // A topic has one type, which selects the serializer: with another type the
+    // samples would be read as the wrong struct.
+    if (_topic->get_type_name() != _type->getName()) {
+      log_error("FastDDSSubscriberMiddleware: topic", topic_name, "already exists with type", _topic->get_type_name(),
+          "and cannot carry", _type->getName());
+      return false;
+    }
 
     efd::DataReaderQos rqos = efd::DATAREADER_QOS_DEFAULT;
 
