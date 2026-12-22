@@ -53,6 +53,13 @@ class BasePublisher;
 class BaseSubscriber;
 class AutowareVehicleStatusPublisher;
 class AutowareLocalizationPublisher;
+class AutowareObjectsPublisher;  // tier4
+struct AutowareObjectsTopics;    // tier4
+namespace msg {
+struct DetectedObjects;               // tier4
+struct TrackedObjects;                // tier4
+struct ObjectLidarVisibilityArray;    // tier4
+}  // namespace msg
 class CarlaCameraPublisher;
 class CarlaClockPublisher;
 class CarlaTransformPublisher;
@@ -307,6 +314,23 @@ public:
       const carla::geom::Transform base_link_transform,
       const carla::sensor::s11n::VehicleStatusData &data,
       void *vehicle_actor);
+  // tier4: object recognition outputs of a sensor.other.autoware_objects
+  // (`actor` is the sensor). The messages are complete, header stamps
+  // included (the sensor stamps them when it samples the simulation and may
+  // publish them later). A null pointer skips that output; an output whose
+  // topic is empty is never sent. The publisher is created on first use per
+  // sensor with `topics`. Returns true if any message was sent.
+  bool ProcessAutowareObjects(
+      void *actor,
+      const AutowareObjectsTopics &topics,
+      msg::DetectedObjects *detected,
+      msg::TrackedObjects *ground_truth,
+      msg::ObjectLidarVisibilityArray *visibility);
+  // tier4: the stamp of the current frame (simulation time, or P(s_k) in wall
+  // stamp mode): what every frame-synchronous output of the frame carries.
+  void GetFrameStamp(int32_t &seconds, uint32_t &nanoseconds) const;
+  // tier4: drops the publisher of a sensor.other.autoware_objects.
+  void UnregisterAutowareObjects(void *actor);
   // Autoware GNSS: publishes the sensor world transform (+ MGRS map offset)
   // as <base>/pose and <base>/pose_with_covariance instead of NavSatFix.
   void ProcessDataFromAutowareGNSS(
@@ -438,6 +462,9 @@ private:
   // so one Autoware ego per simulation, as for the status publishers).
   std::unordered_map<void *, std::shared_ptr<AutowareLocalizationPublisher>>
       _autoware_localization_publishers;
+  // tier4: object recognition publishers per sensor.other.autoware_objects.
+  std::unordered_map<void *, std::shared_ptr<AutowareObjectsPublisher>>
+      _autoware_objects_publishers;
   std::unordered_map<void *, std::vector<void *>> _actor_parents;
   std::shared_ptr<CarlaClockPublisher> _clock_publisher;
   std::unordered_map<void *, std::shared_ptr<BasePublisher>> _publishers;

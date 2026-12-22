@@ -50,6 +50,14 @@ public:
 
     void BeginPlay() override;
 
+    /// tier4: the backend session of this lidar (nullptr before BeginPlay or without a backend),
+    /// for consumers of its object-level returns (IRGLBackend::GetObjectHits).
+    FRGLSessionHandle GetRGLSessionHandle() const { return RGLSessionHandle; }
+
+    /// tier4: true if this lidar only traces rays for object visibility ("rgl_visibility_only"):
+    /// it emits no point cloud and no UDP/ROS 2 output.
+    bool IsRglVisibilityOnly() const { return Description.RglVisibilityOnly; }
+
 protected:
     void EndPlay(EEndPlayReason::Type EndPlayReason) override;
 

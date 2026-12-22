@@ -6,6 +6,7 @@
 
 #include "carla/ros2/publishers/AutowareLocalizationPublisher.h"
 #include "carla/ros2/publishers/PublishTally.h"
+#include "carla/ros2/AutowareMapTransform.h"
 
 #include "carla/Logging.h"
 #include "carla/ros2/middleware/QosProfile.h"
@@ -25,12 +26,6 @@ struct AutowareLocalizationAccelTraits { using msg_type = msg::AccelWithCovarian
 struct AutowareLocalizationTfTraits { using msg_type = msg::TFMessage; };
 
 namespace {
-
-constexpr double kPi = 3.1415926535897932384626433832795;
-
-double NormalizeAngle(double angle) {
-  return std::atan2(std::sin(angle), std::cos(angle));
-}
 
 // Diagonal covariance used by tier4 for both the pose and the twist/accel:
 // x/y 0.01, z 0.04, roll/pitch (or wx/wy) 0.01, yaw (or wz) 0.0001.
@@ -80,21 +75,13 @@ bool AutowareLocalizationPublisher::Write(
     double x, double y, double z, double yaw_degrees,
     double vel_x, double vel_y, double vel_z,
     double ang_vel_x, double ang_vel_y, double ang_vel_z) {
-  // CARLA world -> Autoware map (tier4 5cf27b660): offset from the CARLA
-  // anchor, rotate by -map_to_carla_xy_yaw, unscale, then reflect Y (CARLA is
-  // left-handed) around the map anchor.
-  const double scale =
-      std::abs(config.map_to_carla_scale) > 1.0e-9 ? config.map_to_carla_scale : 1.0;
-  const double d_carla_x = x - config.reference_carla_base_x;
-  const double d_carla_y = y - config.reference_carla_base_y;
-  const double c = std::cos(-config.map_to_carla_xy_yaw);
-  const double s = std::sin(-config.map_to_carla_xy_yaw);
-  const double d_reflected_map_x = (c * d_carla_x - s * d_carla_y) / scale;
-  const double d_reflected_map_y = (s * d_carla_x + c * d_carla_y) / scale;
-  const double map_x = config.reference_map_x + d_reflected_map_x;
-  const double map_y = config.reference_map_y - d_reflected_map_y;
-  const double map_z = config.reference_map_z + (z - config.reference_carla_base_z);
-  const double map_yaw = NormalizeAngle(config.map_to_carla_yaw - yaw_degrees * kPi / 180.0);
+  // CARLA world -> Autoware map (tier4 5cf27b660); shared with the object
+  // ground truth (sensor.other.autoware_objects) so both use one transform.
+  const AutowareMapPose map_pose = CarlaToAutowareMap(config, x, y, z, yaw_degrees);
+  const double map_x = map_pose.x;
+  const double map_y = map_pose.y;
+  const double map_z = map_pose.z;
+  const double map_yaw = map_pose.yaw;
 
   msg::Header map_header;
   map_header.stamp.sec = seconds;

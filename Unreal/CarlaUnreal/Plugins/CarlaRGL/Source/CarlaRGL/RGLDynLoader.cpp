@@ -49,6 +49,14 @@ static fn_rgl_entity_destroy_t fn_rgl_entity_destroy = nullptr;
 typedef rgl_status_t (*fn_rgl_entity_set_transform_t)(rgl_entity_t, const rgl_mat3x4f*);
 static fn_rgl_entity_set_transform_t fn_rgl_entity_set_transform = nullptr;
 
+// tier4: optional entity ids (object-level returns). rgl_entity_set_id tags an entity's hits with an id
+// (RGL_FIELD_ENTITY_ID_I32); rgl_graph_node_remove_child detaches the counting branch again. Resolved
+// silently: without rgl_entity_set_id the object-level returns are unavailable (and reported as such).
+typedef rgl_status_t (*fn_rgl_entity_set_id_t)(rgl_entity_t, int32_t);
+static fn_rgl_entity_set_id_t fn_rgl_entity_set_id = nullptr;
+typedef rgl_status_t (*fn_rgl_graph_node_remove_child_t)(rgl_node_t, rgl_node_t);
+static fn_rgl_graph_node_remove_child_t fn_rgl_graph_node_remove_child = nullptr;
+
 // 7. rgl_scene_set_time
 typedef rgl_status_t (*fn_rgl_scene_set_time_t)(rgl_scene_t, uint64_t);
 static fn_rgl_scene_set_time_t fn_rgl_scene_set_time = nullptr;
@@ -529,6 +537,20 @@ static fn_rgl_node_points_udp_publish_set_next_sequence_t ResolveUdpNextSequence
     fn_##name = (fn_##name##_t)dlsym(Handle, #name); \
     if (!fn_##name) { fprintf(stderr, "RGLDynLoader: warning: failed to resolve %s: %s\n", #name, dlerror()); allResolved = false; }
 
+// tier4: object-level returns (optional symbols, see above).
+rgl_status_t rgl_entity_set_id(rgl_entity_t entity, int32_t id)
+{
+    if (!fn_rgl_entity_set_id) return RGL_INVALID_STATE;
+    RunBeforeSyncAll();   // the call synchronizes every graph (and requests an acceleration structure rebuild)
+    return fn_rgl_entity_set_id(entity, id);
+}
+
+rgl_status_t rgl_graph_node_remove_child(rgl_node_t parent, rgl_node_t child)
+{
+    if (!fn_rgl_graph_node_remove_child) return RGL_INVALID_STATE;
+    return fn_rgl_graph_node_remove_child(parent, child);
+}
+
 bool RGLDynLoader::Load(const char* LibPath)
 {
     if (Handle)
@@ -586,6 +608,10 @@ bool RGLDynLoader::Load(const char* LibPath)
     fn_rgl_node_points_udp_publish_get_sequence_range = ResolveUdpSequenceRange(Handle);
     fn_rgl_node_points_udp_publish_set_next_sequence = ResolveUdpNextSequence(Handle);
 
+    // tier4: optional, no warning (object-level returns are reported unavailable without them).
+    fn_rgl_entity_set_id = (fn_rgl_entity_set_id_t)dlsym(Handle, "rgl_entity_set_id");
+    fn_rgl_graph_node_remove_child = (fn_rgl_graph_node_remove_child_t)dlsym(Handle, "rgl_graph_node_remove_child");
+
     if (!allResolved)
     {
         fprintf(stderr, "RGLDynLoader: some symbols could not be resolved, but library is loaded.\n");
@@ -611,6 +637,8 @@ void RGLDynLoader::Unload()
     fn_rgl_entity_create = nullptr;
     fn_rgl_entity_destroy = nullptr;
     fn_rgl_entity_set_transform = nullptr;
+    fn_rgl_entity_set_id = nullptr;
+    fn_rgl_graph_node_remove_child = nullptr;
     fn_rgl_scene_set_time = nullptr;
     fn_rgl_node_rays_from_mat3x4f = nullptr;
     fn_rgl_node_rays_set_ring_ids = nullptr;
@@ -652,6 +680,16 @@ bool RGLDynLoader::IsLoaded()
 bool RGLDynLoader::IsSkeletalApiAvailable()
 {
     return fn_rgl_mesh_set_bone_weights && fn_rgl_mesh_set_restposes && fn_rgl_entity_set_pose_world;
+}
+
+bool RGLDynLoader::IsEntityIdApiAvailable()
+{
+    return fn_rgl_entity_set_id != nullptr;
+}
+
+bool RGLDynLoader::HasRemoveChild()
+{
+    return fn_rgl_graph_node_remove_child != nullptr;
 }
 
 bool RGLDynLoader::IsUdpTimeOffsetAvailable()

@@ -9,6 +9,8 @@
 #include "RGLCoordinateUtils.h"
 #include "RGLUdpExtensionShim.h"
 #include "RGLDynLoader.h"
+#include "RGLObjectHits.h"
+#include "RGLVisibilitySampling.h"
 
 #include <util/disable-ue4-macros.h>
 #include <rgl/api/core.h>
@@ -453,6 +455,17 @@ void FRGLBackendImpl::SettleUdpCapture(FRGLSession* Session)
     TraceUdp("fail", static_cast<int64_t>(Capture.Record.capture_id), 0);
 }
 
+void FRGLBackendImpl::SettleUdpCaptureNow(FRGLSession* Session)
+{
+    if (!Session->bUdpPending)
+    {
+        return;
+    }
+    SettleUdpCapture(Session);
+    UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
+                             UdpPendingSessions.end());
+}
+
 void FRGLBackendImpl::FlushUdpCaptures()
 {
     const std::vector<FRGLSession*> Pending = std::move(UdpPendingSessions);
@@ -473,6 +486,30 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     Session->Config = Config;
 
     const FLidarDescription& Desc = Config.LidarDesc;
+
+    // tier4: a visibility-only session ("rgl_visibility_only") traces a subset of this lidar's rays and only counts the
+    // returns per object. It needs entity ids, a ratio in (0, 1] and a known sampling.
+    const bool bVisibility = Config.bVisibilityOnly;
+    if (bVisibility)
+    {
+        Session->bVisibilityOnly = true;
+        const char* Reason = nullptr;
+        RGLVisibilitySampling::Strategy Strategy = RGLVisibilitySampling::Strategy::Lattice;
+        const int32 Stride = RGLVisibilitySampling::StrideForRatio(Config.VisibilityRayRatio);
+        if (!RGLDynLoader::IsEntityIdApiAvailable()) Reason = "missing_rgl_entity_set_id";
+        else if (Stride <= 0) Reason = "invalid_ray_ratio";
+        else if (!RGLVisibilitySampling::ParseStrategy(TCHAR_TO_UTF8(*Config.VisibilitySampling), Strategy))
+            Reason = "unknown_sampling";
+        if (Reason)
+        {
+            UE_LOG(LogTemp, Error, TEXT("RGL: visibility-only session rejected: %s"), UTF8_TO_TCHAR(Reason));
+            delete Session;
+            return nullptr;
+        }
+        Session->VisibilityStrategy = Strategy;
+        Session->VisibilityStride = Stride;
+        Session->bCountObjectHits = true;
+    }
 
     if (!World)
     {
@@ -496,9 +533,12 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     rgl_vec2f RayRange = {{ MinRangeM, MaxRangeM }};
     RGL_CHECK_RETURN(rgl_node_rays_set_range(&Session->SetRangeNode, &RayRange, 1), nullptr);
 
-    // 1.6. Set ring IDs (channel assignment for each ray)
-    int32_t DummyRingId = 0;
-    RGL_CHECK_RETURN(rgl_node_rays_set_ring_ids(&Session->SetRingIdsNode, &DummyRingId, 1), nullptr);
+    // 1.6. Set ring IDs (channel assignment for each ray); a visibility-only session outputs no ring ids
+    if (!bVisibility)
+    {
+        int32_t DummyRingId = 0;
+        RGL_CHECK_RETURN(rgl_node_rays_set_ring_ids(&Session->SetRingIdsNode, &DummyRingId, 1), nullptr);
+    }
 
     // 2. RaysTransform node
     rgl_mat3x4f SensorTf = RGLCoord::Identity();
@@ -511,20 +551,29 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // 4. Compact node
     RGL_CHECK_RETURN(rgl_node_points_compact_by_field(&Session->CompactNode, RGL_FIELD_IS_HIT_I32), nullptr);
 
-    // 5. ToSensor node
-    rgl_mat3x4f InvTf = RGLCoord::Identity();
-    RGL_CHECK_RETURN(rgl_node_points_transform(&Session->ToSensorNode, &InvTf), nullptr);
+    if (bVisibility)
+    {
+        // tier4: 5'. the entity ids of the hits only (no point cloud)
+        const rgl_field_t CountField = RGL_FIELD_ENTITY_ID_I32;
+        RGL_CHECK_RETURN(rgl_node_points_yield(&Session->CountYieldNode, &CountField, 1), nullptr);
+    }
+    else
+    {
+        // 5. ToSensor node
+        rgl_mat3x4f InvTf = RGLCoord::Identity();
+        RGL_CHECK_RETURN(rgl_node_points_transform(&Session->ToSensorNode, &InvTf), nullptr);
 
-    // 6. Yield node
-    std::array<rgl_field_t, 3> OutputFields = {
-        RGL_FIELD_XYZ_VEC3_F32,
-        RGL_FIELD_DISTANCE_F32,
-        RGL_FIELD_INTENSITY_F32
-    };
-    RGL_CHECK_RETURN(rgl_node_points_yield(
-        &Session->YieldNode,
-        OutputFields.data(),
-        static_cast<int32_t>(OutputFields.size())), nullptr);
+        // 6. Yield node
+        std::array<rgl_field_t, 3> OutputFields = {
+            RGL_FIELD_XYZ_VEC3_F32,
+            RGL_FIELD_DISTANCE_F32,
+            RGL_FIELD_INTENSITY_F32
+        };
+        RGL_CHECK_RETURN(rgl_node_points_yield(
+            &Session->YieldNode,
+            OutputFields.data(),
+            static_cast<int32_t>(OutputFields.size())), nullptr);
+    }
 
     // Validate all nodes were created
     if (!Session->AllNodesValid())
@@ -540,8 +589,8 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
         return nullptr;
     }
 
-    // 7. (Optional) RGL-native ROS2 publish: FormatNode -> Ros2PublishNode
-    const bool bEnableRglRos2 = !Config.Ros2Topic.IsEmpty();
+    // 7. (Optional) RGL-native ROS2 publish: FormatNode -> Ros2PublishNode (never for a visibility-only session)
+    const bool bEnableRglRos2 = !Config.Ros2Topic.IsEmpty() && !bVisibility;
 
     if (bEnableRglRos2)
     {
@@ -618,7 +667,7 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     // ============================================================================
     // (Optional) UDP Raw Packet publishing branch — AWSIM LidarUdpPublisher port
     // ============================================================================
-    const bool bUdpRequested = Desc.UdpEnabled;
+    const bool bUdpRequested = Desc.UdpEnabled && !bVisibility;
     // Wall stamp mode: everything the packets need is checked first; anything missing is fatal for the run
     // (instead of the warnings below that disable the UDP output).
     const bool bUdpWall = bUdpRequested && !Desc.UdpDestIp.IsEmpty() && StampClock != nullptr;
@@ -773,8 +822,8 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
         }
     }
 
-    // --- Noise nodes (conditional) ---
-    const FString& AngularType = Desc.NoiseAngularType;
+    // --- Noise nodes (conditional; none for a visibility-only session) ---
+    const FString& AngularType = bVisibility ? FString() : Desc.NoiseAngularType;
     const float AngStdDevRad = FMath::DegreesToRadians(Desc.NoiseAngularStdDev);
     const float AngMeanRad = FMath::DegreesToRadians(Desc.NoiseAngularMean);
 
@@ -797,7 +846,7 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
             &Session->AngularNoiseHitpointNode, AngMeanRad, AngStdDevRad, RotAxis));
     }
 
-    if (Desc.NoiseDistanceStdDevBase > 0.0f || Desc.NoiseDistanceStdDevRise > 0.0f)
+    if (!bVisibility && (Desc.NoiseDistanceStdDevBase > 0.0f || Desc.NoiseDistanceStdDevRise > 0.0f))
     {
         RGL_CHECK(rgl_node_gaussian_noise_distance(
             &Session->DistanceNoiseNode,
@@ -855,8 +904,16 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     //   -> [AngularNoiseRay] -> Raytrace -> [AngularNoiseHitpoint] -> [DistanceNoise]
     //   -> Compact -> ToSensor -> Yield
     RGL_CHECK(rgl_graph_node_add_child(Session->UseRaysNode, Session->SetRangeNode));
-    RGL_CHECK(rgl_graph_node_add_child(Session->SetRangeNode, Session->SetRingIdsNode));
-    RGL_CHECK(rgl_graph_node_add_child(Session->SetRingIdsNode, Session->RaysTransformNode));
+    // tier4: a visibility-only session has no ring ids: SetRange takes their place in the chain.
+    if (bVisibility)
+    {
+        RGL_CHECK(rgl_graph_node_add_child(Session->SetRangeNode, Session->RaysTransformNode));
+    }
+    else
+    {
+        RGL_CHECK(rgl_graph_node_add_child(Session->SetRangeNode, Session->SetRingIdsNode));
+        RGL_CHECK(rgl_graph_node_add_child(Session->SetRingIdsNode, Session->RaysTransformNode));
+    }
 
     // RaysTransform -> [AngularNoiseRay] -> Raytrace
     if (Session->AngularNoiseRayNode)
@@ -890,8 +947,15 @@ FRGLSessionHandle FRGLBackendImpl::CreateSession(const FRGLSessionConfig& Config
     }
     RGL_CHECK(rgl_graph_node_add_child(PostRaytraceNode, Session->CompactNode));
 
-    RGL_CHECK(rgl_graph_node_add_child(Session->CompactNode, Session->ToSensorNode));
-    RGL_CHECK(rgl_graph_node_add_child(Session->ToSensorNode, Session->YieldNode));
+    if (bVisibility)
+    {
+        RGL_CHECK(rgl_graph_node_add_child(Session->CompactNode, Session->CountYieldNode));
+    }
+    else
+    {
+        RGL_CHECK(rgl_graph_node_add_child(Session->CompactNode, Session->ToSensorNode));
+        RGL_CHECK(rgl_graph_node_add_child(Session->ToSensorNode, Session->YieldNode));
+    }
 
     // Additional branch: ToSensor -> Ue5ToRos2 -> FormatNode -> Ros2PublishNode (parallel to Yield)
     // UE5 uses left-handed coords (Y=right), ROS2 uses right-handed (Y=left).
@@ -929,9 +993,7 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
     FRGLSession* Session = static_cast<FRGLSession*>(Handle);
 
     // Wall stamp mode: settle this session's capture in flight before its graph goes, and free its UDP name.
-    SettleUdpCapture(Session);
-    UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
-                             UdpPendingSessions.end());
+    SettleUdpCaptureNow(Session);
     if (Session->bUdpWallStamp)
     {
         const auto It = UdpWallNames.find(Session->UdpStampLidar);
@@ -963,6 +1025,8 @@ void FRGLBackendImpl::DestroySession(FRGLSessionHandle Handle)
     Session->ToSensorNode = nullptr;
     Session->YieldNode = nullptr;
     Session->UdpPublishNode = nullptr;
+    Session->CountYieldNode = nullptr;   // tier4: part of the same graph (attached to CompactNode)
+    Session->bCountPending = false;
     Session->bUdpActive = false;
 
     delete Session;
@@ -1305,6 +1369,11 @@ int32 FRGLBackendImpl::GenerateRayPattern(FRGLSession* Session, float DeltaSecon
         Session->RayRanges.Empty();
     }
 
+    // tier4: the pattern's grid, for the visibility subset (RGLVisibilitySampling)
+    Session->PatternSteps = static_cast<int32>(PointsToScanWithOneLaser);
+    Session->PatternStepDeg = AngleDistanceOfLaserMeasure;
+    Session->FullPatternRays = TotalRays;
+
     // Advance starting angle. With capped angle, this properly wraps around.
     InOutHorizontalAngle = std::fmod(
         InOutHorizontalAngle + AngleDistanceOfTick,
@@ -1341,12 +1410,10 @@ FRGLTickResult FRGLBackendImpl::Tick(
     // 0. Wall stamp mode: settle this session's capture of an earlier run before its node updates below
     // synchronize its graph (the other sessions' captures are settled before any call that synchronizes all
     // graphs, e.g. the scene update; see SetStampClock).
-    if (Session->bUdpPending)
-    {
-        SettleUdpCapture(Session);
-        UdpPendingSessions.erase(std::remove(UdpPendingSessions.begin(), UdpPendingSessions.end(), Session),
-                                 UdpPendingSessions.end());
-    }
+    SettleUdpCaptureNow(Session);
+
+    // 0b. tier4: object-level returns. The previous counted capture is read back before this run overwrites it.
+    SettleObjectHits(Session);
 
     // 1. Update scene geometry (only dynamic entities, frame-cached)
     UWorld* World = Session->World.Get();
@@ -1369,6 +1436,8 @@ FRGLTickResult FRGLBackendImpl::Tick(
         // (the distance trigger's cap, the in-range creates, the World Partition culling and the stream warning).
         SceneMgr.SetSensorAuditRange(static_cast<const void*>(Session), Desc.Range);
         SceneMgr.SetSensorAuditParent(static_cast<const void*>(Session), Session->AuditParent.Get());
+        // tier4: a counting sensor raises the skeletal budget to the CARLA actors within its range.
+        SceneMgr.SetSensorCountsObjects(static_cast<const void*>(Session), Session->bCountObjectHits);
         if (Session->SelfCutoutRadiusCm > 0.0f)
         {
             SceneMgr.SetSensorSelfCutout(
@@ -1393,35 +1462,48 @@ FRGLTickResult FRGLBackendImpl::Tick(
             return Result;
         }
 
-        RGL_CHECK(rgl_node_rays_from_mat3x4f(
-            &Session->UseRaysNode,
-            Session->RayTransforms.GetData(),
-            TotalRays));
-
-        RGL_CHECK(rgl_node_rays_set_ring_ids(
-            &Session->SetRingIdsNode,
-            Session->RingIds.GetData(),
-            TotalRays));
-
-        // Update per-ray ranges if periodic range pattern is active
-        if (Session->RayRanges.Num() == TotalRays)
+        if (Session->bVisibilityOnly)
         {
-            RGL_CHECK(rgl_node_rays_set_range(
-                &Session->SetRangeNode,
-                Session->RayRanges.GetData(),
-                TotalRays));
+            // tier4: the subset of the full pattern (rays, ranges, mask); no ring ids.
+            const int32 SubsetRays = UploadVisibilityPattern(Session, TotalRays);
+            if (SubsetRays <= 0)
+            {
+                return Result;
+            }
+            Session->CachedTotalRays = SubsetRays;
         }
-
-        // Apply ray mask
-        if (Session->RayMask.Num() == TotalRays)
+        else
         {
-            RGL_CHECK(rgl_node_raytrace_configure_mask(
-                Session->RaytraceNode,
-                Session->RayMask.GetData(),
+            RGL_CHECK(rgl_node_rays_from_mat3x4f(
+                &Session->UseRaysNode,
+                Session->RayTransforms.GetData(),
                 TotalRays));
-        }
 
-        Session->CachedTotalRays = TotalRays;
+            RGL_CHECK(rgl_node_rays_set_ring_ids(
+                &Session->SetRingIdsNode,
+                Session->RingIds.GetData(),
+                TotalRays));
+
+            // Update per-ray ranges if periodic range pattern is active
+            if (Session->RayRanges.Num() == TotalRays)
+            {
+                RGL_CHECK(rgl_node_rays_set_range(
+                    &Session->SetRangeNode,
+                    Session->RayRanges.GetData(),
+                    TotalRays));
+            }
+
+            // Apply ray mask
+            if (Session->RayMask.Num() == TotalRays)
+            {
+                RGL_CHECK(rgl_node_raytrace_configure_mask(
+                    Session->RaytraceNode,
+                    Session->RayMask.GetData(),
+                    TotalRays));
+            }
+
+            Session->CachedTotalRays = TotalRays;
+        }
         Session->bRayPatternCached = true;
     }
 
@@ -1440,9 +1522,12 @@ FRGLTickResult FRGLBackendImpl::Tick(
     rgl_mat3x4f SensorTf = RGLCoord::ToRGL(SensorWorldTransform);
     RGL_CHECK(rgl_node_rays_transform(&Session->RaysTransformNode, &SensorTf));
 
-    // 4. Update inverse transform for world->sensor conversion
-    rgl_mat3x4f InvTf = RGLCoord::InverseTransform(SensorWorldTransform);
-    RGL_CHECK(rgl_node_points_transform(&Session->ToSensorNode, &InvTf));
+    // 4. Update inverse transform for world->sensor conversion (no point cloud in a visibility-only session)
+    if (Session->ToSensorNode)
+    {
+        rgl_mat3x4f InvTf = RGLCoord::InverseTransform(SensorWorldTransform);
+        RGL_CHECK(rgl_node_points_transform(&Session->ToSensorNode, &InvTf));
+    }
 
     // 4b. Wall stamp mode: the time offset of this capture's UDP packets (RGLUdpStamp.h). Set after the frame's
     // rgl_scene_set_time (SceneMgr.Update above), before the graph runs; the graph uses only this value.
@@ -1522,6 +1607,14 @@ FRGLTickResult FRGLBackendImpl::Tick(
         Session->bUdpPending = true;
         UdpPendingSessions.push_back(Session);
     }
+    // tier4: the capture whose entity ids SettleObjectHits reads back (lazily: at the next Tick or GetObjectHits).
+    if (Session->bCountObjectHits && Session->CountYieldNode)
+    {
+        Session->bCountPending = true;
+        Session->PendingFrame = GFrameCounter;
+        Session->PendingSceneTime = (SimulationTime >= 0.0) ? SimulationTime : (World ? World->GetTimeSeconds() : -1.0);
+        Session->PendingRaysCast = Session->CachedTotalRays;
+    }
 
     // 6. Collect results only if caller needs them
     double T2 = T1;
@@ -1533,7 +1626,7 @@ FRGLTickResult FRGLBackendImpl::Tick(
 
     // 6b. Debug hit dump: the first scan and every N-th after it, read back even when no client listens.
     const FString HitDumpDir = FRGLSceneManager::GetHitDumpDir();
-    if (!HitDumpDir.IsEmpty() &&
+    if (!HitDumpDir.IsEmpty() && Session->YieldNode &&
         (Session->HitDumpScans++ % static_cast<uint64>(FRGLSceneManager::GetHitDumpEvery())) == 0)
     {
         const double DumpSimTime = (SimulationTime >= 0.0) ? SimulationTime : (World ? World->GetTimeSeconds() : -1.0);
@@ -1565,6 +1658,282 @@ FRGLTickResult FRGLBackendImpl::Tick(
     }
 
     return Result;
+}
+
+// ============================================================================
+// tier4: object-level returns (SetObjectHitCounting / GetObjectHits / coverage / RequestSceneSync)
+// ============================================================================
+
+void FRGLBackendImpl::SettleObjectHits(FRGLSession* Session) const
+{
+    if (!Session || !Session->bCountPending)
+    {
+        return;
+    }
+    Session->bCountPending = false;
+    if (!Session->CountYieldNode)
+    {
+        return;
+    }
+    // Waits for the session's graph (when it is still running) and copies the hits' entity ids (4 B per hit).
+    int32_t Count = 0;
+    int32_t Size = 0;
+    rgl_status_t Status = rgl_graph_get_result_size(Session->CountYieldNode, RGL_FIELD_ENTITY_ID_I32, &Count, &Size);
+    if (Status == RGL_SUCCESS && (Count < 0 || Count > 50000000))
+    {
+        Status = RGL_INVALID_STATE;   // get_result_data writes every point it has: refuse rather than overflow
+    }
+    if (Status == RGL_SUCCESS)
+    {
+        Session->EntityIdScratch.SetNumUninitialized(Count, EAllowShrinking::No);
+        if (Count > 0)
+        {
+            Status = rgl_graph_get_result_data(Session->CountYieldNode, RGL_FIELD_ENTITY_ID_I32,
+                                               Session->EntityIdScratch.GetData());
+        }
+    }
+    if (Status != RGL_SUCCESS)
+    {
+        if (!Session->bCountFailureReported)
+        {
+            Session->bCountFailureReported = true;
+            const char* Err = nullptr;
+            rgl_get_last_error_string(&Err);
+            RglBackendEmitLine(FString::Printf(TEXT("rgl_object_hits_failed sensor=%s error=%s"),
+                *Session->Config.SensorName, Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown")));
+        }
+        return;
+    }
+
+    // Object id -> CARLA actor id: the scene manager's table (ids are never reused, so the ids of this capture still
+    // name their actors). Without a scene, every hit is unattributed.
+    static const TArray<uint32> EmptyTable;
+    const FRGLSceneManager* SceneMgr = FRGLSceneManager::FindInstance(Session->World.Get());
+    const TArray<uint32>& Table = SceneMgr ? SceneMgr->GetObjectIdTable() : EmptyTable;
+    RGLObjectHits::Counts Counts;
+    RGLObjectHits::Count(Session->EntityIdScratch.GetData(), static_cast<std::size_t>(Count), Table.GetData(),
+                         static_cast<std::size_t>(Table.Num()), Session->CountScratch, Counts);
+
+    FRGLObjectHits& Hits = Session->LatestHits;
+    Hits.bValid = true;
+    Hits.Source = Session->bVisibilityOnly ? ERGLObjectHitSource::Lightweight : ERGLObjectHitSource::FullResolution;
+    Hits.Frame = Session->PendingFrame;
+    Hits.SceneTimeSeconds = Session->PendingSceneTime;
+    Hits.RaysCast = Session->PendingRaysCast;
+    Hits.RaysFullPattern = Session->FullPatternRays;
+    Hits.TotalHits = Counts.Total;
+    Hits.UnattributedHits = Counts.Unattributed;
+    Hits.HitsByActorId.Reset();
+    for (const auto& Pair : Counts.ByActor)
+    {
+        Hits.HitsByActorId.Add(Pair.first, Pair.second);
+    }
+}
+
+int32 FRGLBackendImpl::UploadVisibilityPattern(FRGLSession* Session, int32 TotalRays)
+{
+    const FLidarDescription& Desc = Session->Config.LidarDesc;
+    const int32 Channels = static_cast<int32>(Desc.Channels);
+    const int32 Steps = Session->PatternSteps;
+    if (Channels <= 0 || Steps <= 0 || Steps * Channels != TotalRays)
+    {
+        return 0;
+    }
+    // Elevation per channel as GenerateRayPattern uses it (per-channel list, else the uniform spread).
+    std::vector<float> Elevations(Channels, 0.0f);
+    std::vector<float> Offsets(Channels, 0.0f);
+    for (int32 Ch = 0; Ch < Channels; ++Ch)
+    {
+        if (Desc.VerticalAngles.Num() > 0)
+        {
+            Elevations[Ch] = Ch < Desc.VerticalAngles.Num() ? Desc.VerticalAngles[Ch] : 0.0f;
+            Offsets[Ch] = Ch < Desc.HorizontalAngleOffsets.Num() ? Desc.HorizontalAngleOffsets[Ch] : 0.0f;
+        }
+        else
+        {
+            Elevations[Ch] = Channels == 1 ? (Desc.UpperFovLimit + Desc.LowerFovLimit) / 2.0f
+                : Desc.UpperFovLimit - static_cast<float>(Ch) * (Desc.UpperFovLimit - Desc.LowerFovLimit) / (Channels - 1);
+        }
+    }
+    const std::vector<int32_t> Ranks = RGLVisibilitySampling::ElevationRanks(Elevations, Offsets);
+    const int32 K = Session->VisibilityStride;
+    Session->VisibilityShift = Session->VisibilityStrategy == RGLVisibilitySampling::Strategy::Lattice
+        ? RGLVisibilitySampling::ChooseLatticeShift(K, Session->PatternStepDeg,
+                                                    RGLVisibilitySampling::MedianElevationGap(Elevations))
+        : 0;
+    const std::vector<int32_t> Indices = RGLVisibilitySampling::SelectRays(
+        Steps, Channels, Ranks, Session->VisibilityStrategy, K, Session->VisibilityShift);
+    const int32 Subset = static_cast<int32>(Indices.size());
+    if (Subset <= 0)
+    {
+        return 0;
+    }
+
+    // The subset of every per-ray array the full session would upload (ring ids excepted: no point cloud).
+    TArray<rgl_mat3x4f> Rays;
+    Rays.SetNumUninitialized(Subset);
+    for (int32 I = 0; I < Subset; ++I) Rays[I] = Session->RayTransforms[Indices[I]];
+    RGL_CHECK_RETURN(rgl_node_rays_from_mat3x4f(&Session->UseRaysNode, Rays.GetData(), Subset), 0);
+    if (Session->RayRanges.Num() == TotalRays)
+    {
+        TArray<rgl_vec2f> Ranges;
+        Ranges.SetNumUninitialized(Subset);
+        for (int32 I = 0; I < Subset; ++I) Ranges[I] = Session->RayRanges[Indices[I]];
+        RGL_CHECK_RETURN(rgl_node_rays_set_range(&Session->SetRangeNode, Ranges.GetData(), Subset), 0);
+    }
+    if (Session->RayMask.Num() == TotalRays)
+    {
+        TArray<int8> Mask;
+        Mask.SetNumUninitialized(Subset);
+        for (int32 I = 0; I < Subset; ++I) Mask[I] = Session->RayMask[Indices[I]];
+        RGL_CHECK_RETURN(rgl_node_raytrace_configure_mask(Session->RaytraceNode, Mask.GetData(), Subset), 0);
+    }
+    // The full arrays are no longer needed (the pattern is generated once).
+    Session->RayTransforms.Empty();
+    Session->RingIds.Empty();
+    Session->RayRanges.Empty();
+    Session->RayMask.Empty();
+
+    return Subset;
+}
+
+bool FRGLBackendImpl::SetObjectHitCounting(FRGLSessionHandle Handle, const void* Subscriber, bool bEnable)
+{
+    if (!Handle || !Subscriber)
+    {
+        return false;
+    }
+    FRGLSession* Session = static_cast<FRGLSession*>(Handle);
+    if (Session->bVisibilityOnly)
+    {
+        return bEnable;   // visibility-only sessions always count
+    }
+    if (bEnable)
+    {
+        if (Session->bCountObjectHits)
+        {
+            Session->CountSubscribers.Add(Subscriber);
+            return true;
+        }
+        if (!RGLDynLoader::IsEntityIdApiAvailable())
+        {
+            static bool bReported = false;
+            if (!bReported)
+            {
+                bReported = true;
+                RglBackendEmitLine(TEXT("rgl_object_hits_unavailable reason=missing_rgl_entity_set_id"));
+                UE_LOG(LogTemp, Error, TEXT("RGL: object hit counting unavailable: the RGL library does not export rgl_entity_set_id."));
+            }
+            return false;
+        }
+        if (!Session->CompactNode)
+        {
+            return false;
+        }
+        if (!Session->CountYieldNode)
+        {
+            // A branch of its own after the existing compaction: the same points the sensor emits (after its noise),
+            // nothing else of the graph changes.
+            const rgl_field_t CountField = RGL_FIELD_ENTITY_ID_I32;
+            rgl_node_t Node = nullptr;
+            RGL_CHECK_RETURN(rgl_node_points_yield(&Node, &CountField, 1), false);
+            // Attaching synchronizes the whole graph and drops its run: a UDP capture in flight is settled first, while
+            // its own result can still be asked for.
+            SettleUdpCaptureNow(Session);
+            if (rgl_graph_node_add_child(Session->CompactNode, Node) != RGL_SUCCESS)
+            {
+                const char* Err = nullptr;
+                rgl_get_last_error_string(&Err);
+                UE_LOG(LogTemp, Error, TEXT("RGL: object hit counting: add_child failed: %s"),
+                    Err ? *FString(UTF8_TO_TCHAR(Err)) : TEXT("unknown"));
+                rgl_graph_destroy(Node);
+                return false;
+            }
+            Session->CountYieldNode = Node;
+        }
+        Session->CountSubscribers.Add(Subscriber);
+        Session->bCountObjectHits = true;
+        return true;
+    }
+
+    if (Session->CountSubscribers.Remove(Subscriber) == 0 || Session->CountSubscribers.Num() > 0)
+    {
+        return true;   // was not subscribed, or others still count
+    }
+    SettleUdpCaptureNow(Session);   // the removal synchronizes the graph (see above)
+    SettleObjectHits(Session);      // the last capture counted stays the latest
+    Session->bCountObjectHits = false;
+    Session->bCountPending = false;
+    if (!Session->CountYieldNode)
+    {
+        return true;
+    }
+    FString Reason = TEXT("missing_rgl_graph_node_remove_child");
+    if (RGLDynLoader::HasRemoveChild())
+    {
+        if (rgl_graph_node_remove_child(Session->CompactNode, Session->CountYieldNode) == RGL_SUCCESS)
+        {
+            rgl_graph_destroy(Session->CountYieldNode);
+            Session->CountYieldNode = nullptr;
+            return true;
+        }
+        const char* Err = nullptr;
+        rgl_get_last_error_string(&Err);
+        Reason = Err ? FString(UTF8_TO_TCHAR(Err)) : FString(TEXT("unknown"));
+    }
+    // The branch stays attached: it runs with every capture, unread, until the session goes or counts again.
+    RglBackendEmitLine(FString::Printf(TEXT("rgl_object_hits_branch_kept sensor=%s reason=%s"),
+        *Session->Config.SensorName, *Reason));
+    return false;
+}
+
+bool FRGLBackendImpl::GetObjectHits(FRGLSessionHandle Handle, FRGLObjectHits& Out)
+{
+    if (!Handle)
+    {
+        return false;
+    }
+    FRGLSession* Session = static_cast<FRGLSession*>(Handle);
+    if (Session->bCountPending)
+    {
+        SettleUdpCaptureNow(Session);   // first to wait for this graph, so it sees its own node's error
+    }
+    SettleObjectHits(Session);   // a capture of this frame is read back now (waits for its graph if still running)
+    if (!Session->LatestHits.bValid)
+    {
+        return false;
+    }
+    Out = Session->LatestHits;
+    return true;
+}
+
+void FRGLBackendImpl::GetActorCoverage(UWorld* World, TMap<uint32, FRGLActorCoverage>& Out) const
+{
+    Out.Reset();
+    if (const FRGLSceneManager* SceneMgr = FRGLSceneManager::FindInstance(World))
+    {
+        SceneMgr->GetActorCoverage(Out);
+    }
+}
+
+bool FRGLBackendImpl::GetSceneDiagnostics(UWorld* World, FRGLSceneDiagnostics& Out) const
+{
+    Out = FRGLSceneDiagnostics();
+    const FRGLSceneManager* SceneMgr = FRGLSceneManager::FindInstance(World);
+    if (!SceneMgr)
+    {
+        return false;
+    }
+    SceneMgr->GetSceneDiagnostics(Out);
+    return Out.bValid;
+}
+
+void FRGLBackendImpl::RequestSceneSync(UWorld* World)
+{
+    if (FRGLSceneManager* SceneMgr = FRGLSceneManager::FindInstance(World))
+    {
+        SceneMgr->RequestSync();
+    }
 }
 
 // ============================================================================

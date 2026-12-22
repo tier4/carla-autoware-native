@@ -140,7 +140,9 @@ static auto FWorldObserver_GetActorState(const FCarlaActor &View, const FActorRe
           size_t sign_id_length = sign_id.length();
           if(max_size < sign_id_length)
           {
-            UE_LOG(LogCarla, Warning, TEXT("The max size of a signal id is 32. %s (%d)"), *fstring_sign_id, sign_id.length());
+            UE_LOG(LogCarla, Warning,
+                TEXT("The max size of a signal id is 32. %s (%zu)"),
+                *fstring_sign_id, sign_id.length());
             sign_id_length = max_size;
           }
           std::memset(state.traffic_light_data.sign_id, '\0', max_size);
@@ -172,7 +174,9 @@ static auto FWorldObserver_GetActorState(const FCarlaActor &View, const FActorRe
         size_t sign_id_length = sign_id.length();
         if(max_size < sign_id_length)
         {
-          UE_LOG(LogCarla, Warning, TEXT("The max size of a signal id is 32. %s (%d)"), *fstring_sign_id, sign_id.length());
+          UE_LOG(LogCarla, Warning,
+              TEXT("The max size of a signal id is 32. %s (%zu)"),
+              *fstring_sign_id, sign_id.length());
           sign_id_length = max_size;
         }
         std::memset(state.traffic_light_data.sign_id, '\0', max_size);
@@ -237,7 +241,9 @@ static auto FWorldObserver_GetDormantActorState(const FCarlaActor &View, const F
         size_t sign_id_length = sign_id.length();
         if(max_size < sign_id_length)
         {
-          UE_LOG(LogCarla, Warning, TEXT("The max size of a signal id is 32. %s (%d)"), *fstring_sign_id, sign_id.length());
+          UE_LOG(LogCarla, Warning,
+              TEXT("The max size of a signal id is 32. %s (%zu)"),
+              *fstring_sign_id, sign_id.length());
           sign_id_length = max_size;
         }
         std::memset(state.traffic_light_data.sign_id, '\0', max_size);
@@ -261,7 +267,9 @@ static auto FWorldObserver_GetDormantActorState(const FCarlaActor &View, const F
     size_t sign_id_length = sign_id.length();
     if(max_size < sign_id_length)
     {
-      UE_LOG(LogCarla, Warning, TEXT("The max size of a signal id is 32. %s (%d)"), *fstring_sign_id, sign_id.length());
+      UE_LOG(LogCarla, Warning,
+          TEXT("The max size of a signal id is 32. %s (%zu)"),
+          *fstring_sign_id, sign_id.length());
       sign_id_length = max_size;
     }
     std::memset(state.traffic_light_data.sign_id, '\0', max_size);

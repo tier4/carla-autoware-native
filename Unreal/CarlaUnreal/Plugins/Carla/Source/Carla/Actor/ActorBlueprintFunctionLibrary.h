@@ -128,6 +128,10 @@ public:
 
   static FActorDefinition MakeVehicleStatusDefinition();
 
+  /// tier4: sensor.other.autoware_objects (AAutowareObjectsSensor): object
+  /// ground truth and simulated object detection for Autoware.
+  static FActorDefinition MakeAutowareObjectsDefinition();
+
   static FActorDefinition MakeIMUDefinition();
 
   /// Creates a definition for the high-precision IMU sensor

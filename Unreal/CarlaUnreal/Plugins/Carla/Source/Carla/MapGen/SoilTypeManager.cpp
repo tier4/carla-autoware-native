@@ -40,8 +40,10 @@ void ASoilTypeManager::Tick(float DeltaTime)
 
       FString TypeStr = GetTerrainPropertiesAtGlobalLocation(GlobalCarPos).ToString();
       
-      UE_LOG(LogCarla, Log, TEXT("Current Tile Index %d ----> (%d, %d, %d) with position L[%f, %f, %f] G[%f, %f, %f] Terrain Type: %s"),
-        TileIndex, TileVector.X, TileVector.Y, TileVector.Z, CarPos.X, CarPos.Y, CarPos.Z, GlobalCarPos.X, GlobalCarPos.Y, GlobalCarPos.Z,
+      UE_LOG(LogCarla, Log,
+        TEXT("Current Tile Index %llu ----> (%d, %d, %d) with position L[%f, %f, %f] G[%f, %f, %f] Terrain Type: %s"),
+        static_cast<unsigned long long>(TileIndex), TileVector.X, TileVector.Y, TileVector.Z,
+        CarPos.X, CarPos.Y, CarPos.Z, GlobalCarPos.X, GlobalCarPos.Y, GlobalCarPos.Z,
         *TypeStr);
     }
   }

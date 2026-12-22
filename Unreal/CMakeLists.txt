@@ -91,6 +91,7 @@ set (
   Boost::asio
   Boost::geometry
   Boost::gil
+  Boost::json
   Eigen3::Eigen
   zlibstatic
   png_static
