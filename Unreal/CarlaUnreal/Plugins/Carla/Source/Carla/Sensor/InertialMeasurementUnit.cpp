@@ -152,14 +152,14 @@ carla::geom::Vector3D AInertialMeasurementUnit::ComputeAccelerometer(
 }
 
 carla::geom::Vector3D AInertialMeasurementUnit::ComputeAccelerometerAtTime(
-    const float CurrentTime)
+    const double CurrentTime)
 {
   if (!FMath::IsFinite(PrevTime))
   {
     PrevTime = CurrentTime;
     return {};
   }
-  const float DeltaTime = CurrentTime - PrevTime;
+  const float DeltaTime = static_cast<float>(CurrentTime - PrevTime);
   PrevTime = CurrentTime;
   if (DeltaTime <= 0.0f)
   {

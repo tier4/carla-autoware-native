@@ -53,7 +53,7 @@ public:
   /// given simulation time and the time of the previous call. Used by
   /// sensor.other.imu_highprecision, which does not call this every tick.
   /// Returns zero on the first call (no previous time yet).
-  carla::geom::Vector3D ComputeAccelerometerAtTime(const float CurrentTime);
+  carla::geom::Vector3D ComputeAccelerometerAtTime(const double CurrentTime);
 
   /// Gyroscope: measures angular velocity in rad/sec
   virtual carla::geom::Vector3D ComputeGyroscope();
@@ -102,7 +102,7 @@ private:
   float PrevDeltaTime;
 
   /// tier4: simulation time of the previous ComputeAccelerometerAtTime call.
-  float PrevTime{std::numeric_limits<float>::quiet_NaN()};
+  double PrevTime{std::numeric_limits<double>::quiet_NaN()};
 
   /// Multi-GPU secondary: the primary IMU's rotation relative to its parent.
   TOptional<FQuat> MirroredLocalRotation;

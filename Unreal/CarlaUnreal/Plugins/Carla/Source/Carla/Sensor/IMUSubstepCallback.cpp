@@ -5,6 +5,9 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "Carla/Sensor/IMUSubstepCallback.h"
+#if __has_include("ISimulationClockProvider.h")
+#include "ISimulationClockProvider.h"
+#endif
 
 void FIMUSubstepCallback::OnPostSolve_Internal()
 {
@@ -40,6 +43,9 @@ void FIMUSubstepCallback::OnPostSolve_Internal()
 
   FIMUSubstepOutput& Out = GetProducerOutputData_Internal();
   FIMUSubstepSample S;
+#if __has_include("ISimulationClockProvider.h")
+  S.SolvedNs = ISimulationClockProvider::CurrentStepNs();
+#endif
   S.PosP = FVector(Rigid->GetP());
   S.RotQ = FQuat(Rigid->GetQ());
   S.Dt   = static_cast<float>(GetDeltaTime_Internal());

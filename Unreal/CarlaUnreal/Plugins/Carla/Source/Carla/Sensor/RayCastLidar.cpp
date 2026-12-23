@@ -60,6 +60,10 @@ void ARayCastLidar::Set(const FLidarDescription &LidarDescription)
 void ARayCastLidar::SendData(const float DeltaTime)
 {
   TRACE_CPUPROFILER_EVENT_SCOPE(ARayCastLidar::SendData);
+  if (GetEpisode().HasExternalTime())
+  {
+    LidarData.SetHorizontalAngle(GetScanAngle());
+  }
   auto DataStream = GetDataStream(*this);
   auto SensorTransform = DataStream.GetSensorTransform();
 

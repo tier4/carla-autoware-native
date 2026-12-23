@@ -462,6 +462,27 @@ TEST(Ros2StampNs, GroupPublishCountsWhenAnyTopicWasSent) {
   EXPECT_EQ(*next, *frame + 1000 + 100'000'000);
 }
 
+TEST(Ros2StampNs, BoundedExternalSamplesSurviveRenderStall) {
+  StampClockConfig cfg = WallConfig();
+  cfg.back_ns = 2 * kSec;
+  cfg.history_ns = 2 * kSec;
+  StampClockRuntime rt(cfg, 5);
+  const auto first = rt.OnTickAt(1, 1, kS0, 100 * kSec, kSec, true);
+  ASSERT_TRUE(first);
+  rt.NoteFrameSent();
+  const auto resumed = rt.OnTickAt(1, 2, kS0 + 9 * kSec, 109 * kSec, 10 * kSec, true);
+  ASSERT_TRUE(resumed);
+  EXPECT_EQ(*resumed - *first, 9 * kSec);
+  const auto sample = rt.ImuStampNs(1, 250000);
+  ASSERT_TRUE(sample);
+  EXPECT_EQ(*resumed - *sample, 250000);
+  rt.NoteFrameSent();
+  const auto reload = rt.OnTickAt(2, 3, 0, 112 * kSec, 13 * kSec, true);
+  ASSERT_TRUE(reload);
+  EXPECT_GT(*reload, *resumed);
+  EXPECT_FALSE(rt.HasFatal());
+}
+
 TEST(Ros2StampNs, RuntimeTickLongerThanSupportedIsFatal) {
   TempDir dir;
   ASSERT_FALSE(dir.path.empty());

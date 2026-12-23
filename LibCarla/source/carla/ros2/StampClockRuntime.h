@@ -194,27 +194,29 @@ public:
   /// of every frame-synchronous output of this frame (e.g. /clock): P(s_ns),
   /// held strictly increasing over the frames. nullopt on a fatal error (the
   /// frame must then output nothing).
-  std::optional<int64_t> OnTick(uint32_t episode, uint64_t frame, int64_t s_ns) {
+  std::optional<int64_t> OnTick(uint32_t episode, uint64_t frame, int64_t s_ns,
+                                bool bounded_samples = false) {
     const int64_t real_ns = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
     const int64_t mono_ns = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
-    return OnTickAt(episode, frame, s_ns, real_ns, mono_ns);
+    return OnTickAt(episode, frame, s_ns, real_ns, mono_ns, bounded_samples);
   }
 
   /// OnTick with given clock readings (tests).
   std::optional<int64_t> OnTickAt(uint32_t episode, uint64_t frame, int64_t s_ns,
-                                  int64_t real_ns, int64_t mono_ns) {
+                                  int64_t real_ns, int64_t mono_ns,
+                                  bool bounded_samples = false) {
     std::unique_lock<std::mutex> lock(_mutex);
     if (!_fatal.empty()) return std::nullopt;
-    // The episode lower bound (back_ns) assumes that a sample lies at most
-    // one tick before s_k, and back_ns covers kStampMaxTickNs only. The first
-    // tick of an episode advances from simulation time 0.
+    // Stock sensors can point back one whole tick. An independent solver may
+    // advance during a long render stall. That host bounds sample age at
+    // the source instead, and still records the actual frame interval.
     const bool same_episode = _have_tick && episode == _tick_episode;
     const int64_t prev_s_ns = same_episode ? _frame_s_ns : 0;
-    const bool too_long = static_cast<__int128>(s_ns) - prev_s_ns > kStampMaxTickNs;
+    const bool too_long = !bounded_samples && static_cast<__int128>(s_ns) - prev_s_ns > kStampMaxTickNs;
     const StampInterval iv = _clock.OnTick(episode, frame, s_ns, real_ns, mono_ns);
     // The interval of this tick is written below. The consumers of the map
     // read it from the StampClock's kept intervals (KeptIntervalsAfter).

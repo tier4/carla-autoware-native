@@ -154,6 +154,8 @@ protected:
   std::vector<std::vector<bool>> RayPreprocessCondition;
   std::vector<uint32_t> PointsPerChannel;
 
+  float GetScanAngle() const { return SemanticLidarData.GetHorizontalAngle(); }
+
 private:
   FSemanticLidarData SemanticLidarData;
 

@@ -92,6 +92,9 @@ public:
   /// Sim mode (default): sets the frame stamp from the simulation time in
   /// seconds and publishes /clock with it.
   void SetTimestamp(double timestamp);
+
+  /// Use exact nanosecond conversion for externally timed snapshots and samples.
+  void SetExternalClock(bool active);
   /// Wall mode (-ros2-stamp-clock=wall): sets the frame stamp to P(s_k)
   /// (int64 ns, from StampClockRuntime::OnTick) and publishes /clock with it.
   /// Every frame-synchronous output of the frame carries this stamp.
@@ -197,7 +200,7 @@ public:
       const carla::geom::Transform sensor_transform,
       int W, int H, float Fov,
       const carla::SharedBufferView buffer,
-      void *actor = nullptr);
+      void *actor = nullptr, double capture_seconds = -1.0);
   void ProcessDataFromGNSS(
       uint64_t sensor_type,
       carla::streaming::detail::stream_id_type stream_id,
@@ -466,6 +469,7 @@ private:
   std::unordered_map<void *, std::shared_ptr<AutowareObjectsPublisher>>
       _autoware_objects_publishers;
   std::unordered_map<void *, std::vector<void *>> _actor_parents;
+  std::atomic<bool> _external_clock{false};
   std::shared_ptr<CarlaClockPublisher> _clock_publisher;
   std::unordered_map<void *, std::shared_ptr<BasePublisher>> _publishers;
   std::unordered_map<void *, std::shared_ptr<CarlaCameraPublisher>> _camera_publishers;

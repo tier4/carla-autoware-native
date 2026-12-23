@@ -26,4 +26,8 @@ class CARLA_API ASensorFactory : public ACarlaActorFactory
   FActorSpawnResult SpawnActor(
       const FTransform &SpawnAtTransform,
       const FActorDescription &ActorDescription) final;
+
+private:
+  // Only aliases accepted by GetDefinitions can open a provider session.
+  TMap<FString, class ISimulationSensorProvider*> ExternalProviders;
 };

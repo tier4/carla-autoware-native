@@ -100,13 +100,20 @@ private:
   FQuat PrevRotation = FQuat::Identity;
 
   /// World time (seconds) of the previous tick; NaN until first valid tick.
-  float PrevGyroTime = std::numeric_limits<float>::quiet_NaN();
+  double PrevGyroTime = std::numeric_limits<double>::quiet_NaN();
 
   // ---- Substep callback wiring ----
 
   FIMUSubstepCallback* SubstepCallback = nullptr;
+  // A little over two seconds of raw solves at 4 kHz.
+  static constexpr int32 MaxPendingSamples = 8192;
+  TArray<FIMUSubstepSample> DeferredSamples;
+  int64 LastSampleNs = -1;
+  TWeakObjectPtr<AActor> PhysicsOwner;
   Chaos::FSingleParticlePhysicsProxy* VehicleProxy = nullptr;
 
+  void PrepareObservation(double FrameSeconds) override;
+  void FeedSubstepProxy();
   void RegisterSubstepCallback();
   void UnregisterSubstepCallback();
 
@@ -116,7 +123,7 @@ private:
   /// a valid proxy is available, otherwise falls back to upsample.
   EIMUOutputMode ConfiguredMode = EIMUOutputMode::Auto;
 
-  /// Target publish rate in Hz for the upsample (ZOH) path.
+  /// Target rate for upsampling and auto sampling on an independent physics timeline.
   float OutputRateHz = 200.0f;
 
   // ---- Mount (sensor relative to vehicle body), captured once ----

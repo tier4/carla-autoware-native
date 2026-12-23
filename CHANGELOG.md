@@ -4,6 +4,9 @@
 
 #### Unreal Engine 5.8
 
+* **Optional simulation providers** — Engines can register external sensor blueprints and supply synchronized frame and physics timestamps. Native sensors remain available when no provider is installed.
+* **Stepping with an external physics clock** — Synchronous mode now holds the engine clock and its sensors between ticks. Asynchronous mode runs in real time. Scripts that ticked in synchronous mode for real time should switch to asynchronous mode.
+
 * **CARLA now runs on Unreal Engine 5.8**, on CARLA's own fork of the engine. It brings World Partition streaming and Large World Coordinates for the large maps, Lumen global illumination and virtual shadow maps, hardware ray tracing, and the path tracer the ray-traced lens cameras render through.
 * Added **Ubuntu 24.04** support alongside 22.04, and **NVIDIA RTX 50 series (Blackwell)** support with driver 570+ and CDI-based Docker instructions.
 * The CARLA version is now **1.0**. The NVIDIA install scripts no longer hard-code it: they take it from `CARLA_VERSION_MAJOR/MINOR` in the top-level `CMakeLists.txt`.

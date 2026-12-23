@@ -11,6 +11,7 @@
 #include "Carla/Actor/CarlaActorFactory.h"
 #include "Carla/Game/CarlaEpisode.h"
 #include "Carla/Game/Tagger.h"
+#include "Carla/Sensor/ExternalSensor.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
 #include "Carla/Vehicle/VehicleControl.h"
 
@@ -91,9 +92,14 @@ void UActorDispatcher::Bind(ACarlaActorFactory &ActorFactory)
 // map, so they are refused when created, also when replayed from a recording.
 // RefuseAsyncOutput raises the fatal error that stops the server. Wall mode
 // always has the native ROS 2 runtime (the engine refuses it otherwise).
-static bool UActorDispatcher_RefusedInWallStampMode(const FActorDescription &Description)
+static bool UActorDispatcher_RefusedInWallStampMode(const FActorDescription &Description, const UClass* SensorClass)
 {
 #ifdef WITH_ROS2
+  // A provider consumes the host's mapped observation stamp at capture.
+  // Native asynchronous cameras still have the existing wall-mode guard.
+#if __has_include("ISimulationSensorTimestamp.h")
+  if (SensorClass == AExternalSensor::StaticClass()) return false;
+#endif
   if (Description.Id.StartsWith(TEXT("sensor.camera."), ESearchCase::CaseSensitive) &&
       carla::ros2::ROS2::GetInstance()->RefuseAsyncOutput(TCHAR_TO_UTF8(*Description.Id)))
   {
@@ -143,7 +149,7 @@ TPair<EActorSpawnResultStatus, FCarlaActor*> UActorDispatcher::SpawnActor(
     }
   }
   #endif
-  if (UActorDispatcher_RefusedInWallStampMode(Description))
+  if (UActorDispatcher_RefusedInWallStampMode(Description, *Class))
   {
     return MakeTuple(EActorSpawnResultStatus::InvalidDescription, nullptr);
   }
@@ -212,7 +218,7 @@ AActor* UActorDispatcher::ReSpawnActor(
     return nullptr;
   }
 
-  if (UActorDispatcher_RefusedInWallStampMode(Description))
+  if (UActorDispatcher_RefusedInWallStampMode(Description, *Class))
   {
     return nullptr;
   }

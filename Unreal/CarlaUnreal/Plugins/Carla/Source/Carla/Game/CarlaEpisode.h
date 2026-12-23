@@ -114,6 +114,10 @@ public:
     return StampClock.get();
   }
 
+  // The host maps each observed frame once for ROS and external outputs.
+  static constexpr int64 ExternalMaxLagNs = 2000000000;
+  TOptional<int64> GetWallFrameNs() const { return WallFrameNs; }
+
   /// The episode number the StampClock knows this episode by (1 for
   /// the first episode of the run, +1 per later one; 0 in sim mode).
   uint32 GetStampClockEpisode() const
@@ -138,6 +142,8 @@ public:
   }
 
   /// Game seconds since the start of this episode.
+  bool HasExternalTime() const { return bExternalTime; }
+
   double GetElapsedGameTime() const
   {
     return ElapsedGameTime;
@@ -483,6 +489,7 @@ private:
   // mode only; never set without ROS 2).
   std::shared_ptr<carla::ros2::StampClockRuntime> StampClock;
   uint32 StampClockEpisode = 0u;
+  TOptional<int64> WallFrameNs;
 
   const uint64 Id = 0u;
 
@@ -490,6 +497,7 @@ private:
   double ElapsedGameTime = 0.0;
 
   // visual time (used by clounds and other FX that need to be deterministic)
+  bool bExternalTime = false;
   double VisualGameTime = 0.0;
 
   UPROPERTY(VisibleAnywhere)

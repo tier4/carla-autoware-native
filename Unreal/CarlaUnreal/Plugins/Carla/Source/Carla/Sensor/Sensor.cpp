@@ -37,6 +37,10 @@ void ASensor::BeginPlay()
     bPrimaryDrivenTick = true;
     SetActorTickInterval(0.0f);
   }
+  if (CurrentEpisode && CurrentEpisode->HasExternalTime())
+  {
+    PreviousObservation = CurrentEpisode->GetElapsedGameTime();
+  }
   Super::BeginPlay();
   FSensorManager& SensorManager = CurrentEpisode->GetSensorManager();
   SensorManager.RegisterSensor(this);
@@ -98,7 +102,10 @@ void ASensor::Tick(const float DeltaTime)
   
   ReadyToTick = true;
   ReadyToTickDeltaSeconds = SensorDeltaTime;
-  PrePhysTick(SensorDeltaTime);
+  if (!GetEpisode().HasExternalTime())
+  {
+    PrePhysTick(SensorDeltaTime);
+  }
 }
 
 void ASensor::SetSeed(const int32 InSeed)
@@ -145,14 +152,31 @@ void ASensor::EndPlay(EEndPlayReason::Type EndPlayReason)
   }
 }
 
+void ASensor::PrepareObservation(double FrameSeconds)
+{
+  if (!ReadyToTick) return;
+  if (PreviousObservation < 0.0 || FrameSeconds <= PreviousObservation)
+  {
+    // A repeated physics snapshot is not another measurement. Never divide
+    // by zero or accumulate a delta across a clock reset.
+    PreviousObservation = FrameSeconds;
+    ReadyToTick = false;
+    return;
+  }
+  ReadyToTickDeltaSeconds = static_cast<float>(FrameSeconds - PreviousObservation);
+  PreviousObservation = FrameSeconds;
+  // External observations are prepared after the physics handoff, before
+  // any post-physics consumer runs (including the V2X receive phase).
+  PrePhysTick(ReadyToTickDeltaSeconds);
+}
+
 void ASensor::PostPhysTickInternal(UWorld *World, ELevelTick TickType, [[maybe_unused]] float DeltaSeconds)
 {
   TRACE_CPUPROFILER_EVENT_SCOPE(ASensor::PostPhysTickInternal);
   if(ReadyToTick)
   {
-    // DeltaSeconds is only the current physics substep's delta; this sensor's
-    // own tick interval may span several substeps, so the correct elapsed
-    // time is ReadyToTickDeltaSeconds (captured in Tick(), see Sensor.h).
+    // The frame delta can cover fewer steps than this sensor's interval.
+    // Use the per-sensor value latched by PrepareObservation or the UE tick.
     PostPhysTick(World, TickType, ReadyToTickDeltaSeconds);
     ReadyToTick = false;
   }

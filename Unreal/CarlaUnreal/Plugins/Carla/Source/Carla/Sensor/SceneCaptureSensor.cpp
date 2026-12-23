@@ -1199,7 +1199,8 @@ void ASceneCaptureSensor::UpdateExposureMotionBlur(UWorld *World, float DeltaTim
 {
   // Simulation time between two captures of this sensor: the motion vectors
   // span it (the view state keeps the previous capture's matrices).
-  const double Now = World != nullptr ? World->GetTimeSeconds() : 0.0;
+  const double Now = GetEpisode().HasExternalTime()
+      ? GetEpisode().GetElapsedGameTime() : (World != nullptr ? World->GetTimeSeconds() : 0.0);
   const float Interval = LastCaptureTime >= 0.0 && Now > LastCaptureTime
       ? static_cast<float>(Now - LastCaptureTime)
       : FMath::Max(DeltaTime, 1e-3f);

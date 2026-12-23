@@ -141,7 +141,7 @@ void AVehicleStatusSensor::CollectAndStream(float /*DeltaSeconds*/)
 
   const FVehicleStatusData Msg
   {
-    static_cast<double>(GetWorld()->GetTimeSeconds()),
+    GetEpisode().HasExternalTime() ? GetEpisode().GetElapsedGameTime() : double(GetWorld()->GetTimeSeconds()),
     static_cast<float>(VelocityInfo.GetSpeed()),
     static_cast<float>(VelocityInfo.Velocity.X),
     static_cast<float>(VelocityInfo.Velocity.Y),
