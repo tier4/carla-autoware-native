@@ -1104,6 +1104,14 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
   }
   while (bSynchronousMode && !Server.TickCueReceived());
 
+#if CARLA_HAS_EXTERNAL_CLOCK
+  // Do not let a stepped run outpace its sensors.
+  if (bSynchronousMode && ExternalClock && CurrentEpisode)
+  {
+    CurrentEpisode->GetSensorManager().FlushExternalSensors();
+  }
+#endif
+
   // load_world() only schedules the travel, for the next engine frame: this
   // frame still belongs to the world being left, and is never sent.
   bool bLeavingWorld = FCarlaEngine_IsWorldTravelPending(World);
@@ -1793,6 +1801,13 @@ void FCarlaEngine::OnEpisodeSettingsChanged(const FEpisodeSettings &Settings)
   PhysSett->MaxSubsteps = Settings.MaxSubsteps;
 
   UWorld* World = CurrentEpisode->GetWorld();
+#if CARLA_HAS_EXTERNAL_CLOCK
+  if (ExternalClock &&
+      !FExternalSimulationClock::Configure(*World, bSynchronousMode, Settings.FixedDeltaSeconds))
+  {
+    UE_LOG(LogCarla, Error, TEXT("The external clock cannot step by fixed_delta_seconds; physics keeps its previous mode"));
+  }
+#endif
   ALargeMapManager* LargeMapManager = UCarlaStatics::GetLargeMapManager(World);
   if (LargeMapManager)
   {

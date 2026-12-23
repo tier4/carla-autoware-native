@@ -35,4 +35,5 @@ class CARLA_API AExternalSensor : public ASensor
 public:
   explicit AExternalSensor(const FObjectInitializer& ObjectInitializer);
   void PostPhysTick(UWorld* World, ELevelTick TickType, float DeltaSeconds) override;
+  void Flush();
 };

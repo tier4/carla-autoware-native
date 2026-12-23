@@ -6,6 +6,7 @@
 
 #include "SensorManager.h"
 #include "Carla/Sensor/CarlaLidarSubsystem.h"
+#include "Carla/Sensor/ExternalSensor.h"
 #include "Engine/World.h"
 #include "Sensor.h"
 #include "Carla/Sensor/ImageUtil.h"
@@ -55,6 +56,17 @@ void FSensorManager::PrepareExternalFrame(UWorld* World, double FrameSeconds)
     Event();
   }
   PendingEvents.Reset();
+}
+
+void FSensorManager::FlushExternalSensors()
+{
+  for (ASensor* Sensor : SensorList)
+  {
+    if (auto* External = Cast<AExternalSensor>(Sensor))
+    {
+      External->Flush();
+    }
+  }
 }
 
 void FSensorManager::PostPhysTick(UWorld *World, ELevelTick TickType, float DeltaSeconds)

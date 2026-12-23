@@ -24,6 +24,7 @@
 #include "Carla/Weather/Weather.h"
 #include "Carla/AI/WalkerAIController.h"
 #include "Carla/Navigation/CarlaNavigationSubsystem.h"
+#include "Carla/Game/ExternalClock.h"
 #include "Carla/Game/Tagger.h"
 #include "Carla/Game/CarlaStatics.h"
 #include "Carla/ContentPacks/ContentPackManager.h"
@@ -958,6 +959,14 @@ void FCarlaServer::FPimpl::BindActions()
   {
     REQUIRE_CARLA_EPISODE();
     REQUIRE_PRIMARY_SERVER();
+#if CARLA_HAS_EXTERNAL_CLOCK
+    const FEpisodeSettings Requested(settings);
+    if (Episode->HasExternalTime() && !FExternalSimulationClock::Configure(
+        *Episode->GetWorld(), Requested.bSynchronousMode, Requested.FixedDeltaSeconds))
+    {
+      RESPOND_ERROR("synchronous mode on this engine needs fixed_delta_seconds in multiples of its physics step (0.00025 s), at least two steps");
+    }
+#endif
     Episode->ApplySettings(settings);
     StreamingServer.SetSynchronousMode(settings.synchronous_mode);
 

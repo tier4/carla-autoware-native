@@ -1,6 +1,9 @@
 // This work is licensed under the terms of the MIT license.
 #include "Carla/Sensor/ExternalSensor.h"
 #include "Carla/Game/CarlaEpisode.h"
+#if __has_include("ISimulationClockProvider.h")
+#include "ISimulationClockProvider.h"
+#endif
 
 AExternalSensor::AExternalSensor(const FObjectInitializer& ObjectInitializer)
   : Super(ObjectInitializer)
@@ -29,6 +32,16 @@ void AExternalSensor::PostPhysTick(UWorld*, ELevelTick, float)
     }
 #endif
     ExternalSession->Update(Carrier, GetActorTransform(), GetEpisode().GetElapsedGameTime());
+  }
+#endif
+}
+
+void AExternalSensor::Flush()
+{
+#ifdef SIMULATION_CLOCK_HAS_STEPPING
+  if (ExternalSession)
+  {
+    ExternalSession->Flush();
   }
 #endif
 }

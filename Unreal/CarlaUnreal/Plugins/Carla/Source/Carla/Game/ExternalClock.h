@@ -38,6 +38,23 @@ public:
     }
     return {};
   }
+
+  // Synchronous mode releases physics one frame at a time. Asynchronous mode
+  // lets it follow the wall clock. False if the clock cannot do what is asked.
+  static bool Configure(UWorld& World, bool bSynchronous, const TOptional<double>& FixedDelta)
+  {
+#ifdef SIMULATION_CLOCK_HAS_STEPPING
+    if (bSynchronous && FixedDelta.Get(0.0) <= 0.0) return false;
+    for (auto* Provider : IModularFeatures::Get().GetModularFeatureImplementations<ISimulationClockProvider>(
+        ISimulationClockProvider::FeatureName()))
+    {
+      if (Provider->SetFrameSeconds(World, bSynchronous ? FixedDelta.GetValue() : 0.0)) return true;
+    }
+    return false;
+#else
+    return true;
+#endif
+  }
 };
 #else
 #define CARLA_HAS_EXTERNAL_CLOCK 0

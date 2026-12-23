@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # This work is licensed under the terms of the MIT license.
-"""Check a real-time clock provider on an isolated, idle server.
+"""Check an engine clock provider on an isolated, idle server.
 
-Run directly against a primary with an independent physics clock. The test
-pauses client ticks while physics advances. No map-specific spawn is needed.
+Run directly against a primary with an independent physics clock. Physics must
+hold while the client pauses its ticks in synchronous mode, and follow the wall
+clock in asynchronous mode. No map-specific spawn is needed.
 """
 import argparse
 import math
@@ -13,7 +14,7 @@ import time
 import carla
 
 
-def verify(samples):
+def verify(samples, period):
     if len(samples) < 6:
         raise AssertionError("too few scans")
     intervals = []
@@ -24,8 +25,37 @@ def verify(samples):
         turns = (current.horizontal_angle - previous.horizontal_angle) / math.tau
         if dt <= 0 or abs(math.remainder(turns - dt, 1.0)) > 1e-5:
             raise AssertionError((current.frame, dt, turns))
-    if max(intervals) < 0.2:
-        raise AssertionError("physics did not advance during the pause")
+    # The first interval depends on where the sensor joins the schedule.
+    if any(abs(dt - period) > 1e-6 for dt in intervals[1:]):
+        raise AssertionError(("physics did not hold during the pause", intervals))
+
+
+def verify_real_time(world):
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    time.sleep(0.5)
+    ends = []
+    for _ in range(2):
+        ends.append((world.wait_for_tick().timestamp.elapsed_seconds, time.monotonic()))
+        time.sleep(3)
+    speed = (ends[1][0] - ends[0][0]) / (ends[1][1] - ends[0][1])
+    if abs(speed - 1) > 0.02:
+        raise AssertionError(("asynchronous mode is not real time", speed))
+    print("real time", speed)
+
+
+def verify_rejected(world):
+    for delta in (None, 0.0501):
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = delta
+        try:
+            world.apply_settings(settings)
+        except RuntimeError:
+            continue
+        raise AssertionError(("accepted an unsupported step", delta))
 
 
 def main():
@@ -51,7 +81,7 @@ def main():
             bp.set_attribute("points_per_second", "4000")
             sensor = world.spawn_actor(bp, carla.Transform(carla.Location(z=10)))
             received = queue.Queue()
-            sensors.append((sensor, received))
+            sensors.append((sensor, received, period))
             sensor.listen(received.put)
         stamps = {}
         for index in range(40):
@@ -59,7 +89,7 @@ def main():
             world.tick(60)
             stamp = world.get_snapshot().timestamp
             stamps[stamp.frame] = stamp.elapsed_seconds
-        for sensor, received in sensors:
+        for sensor, received, period in sensors:
             sensor.stop()
             samples = []
             while not received.empty():
@@ -68,10 +98,12 @@ def main():
                     if abs(stamps[sample.frame] - sample.timestamp) > 1e-8:
                         raise AssertionError("scan timestamp differs from snapshot")
                     samples.append(sample)
-            verify(samples)
+            verify(samples, period)
             print(sensor.type_id, len(samples), "scans passed")
+        verify_rejected(world)
+        verify_real_time(world)
     finally:
-        for sensor, _ in sensors:
+        for sensor, *_ in sensors:
             sensor.destroy()
         world.apply_settings(previous)
 

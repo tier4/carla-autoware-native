@@ -174,6 +174,15 @@ The client stream (`listen()`) of `sensor.other.imu_highprecision` receives one 
 
 **External simulation clocks**
 
+An engine with its own physics clock takes its mode from the world settings:
+
+| Settings | Physics |
+|---|---|
+| `synchronous_mode=False` | Real time. Physics follows the wall clock whatever the frame rate. |
+| `synchronous_mode=True` with `fixed_delta_seconds` | Each `world.tick()` releases one step at the real-time pace, then physics, cameras, LiDAR and radar hold until the next tick. The tick interval sets the speed, up to 1x. |
+
+`autoware_demo.py --hz_rate 20 --time_scale 0.5` runs at half speed. A `--time_scale` above 1 has no further effect on such an engine. `apply_settings` fails if `fixed_delta_seconds` is missing in synchronous mode or is not a multiple of the physics step. Use `use_sim_time=true` when stepping.
+
 The primary samples the optional engine clock after physics. The startup log reports acquisition or fallback on builds exposing the clock interface. On a stock engine the existing tick scheduler still supplies the intervals. With an external clock, the scheduler selects which sensors are due and each sensor measures elapsed time from its previous observation. A repeated solver timestamp produces no new observation. Collision events retain their hit-frame data until the frame time is available. A mirrored external sensor on a secondary does not open an output session.
 
 For a high-precision IMU, `substep_mode=substep` sends every available solve to ROS 2 and the raw sink. The client receives the newest solve at each sensor tick. In `auto` mode it receives the newest selected solve. Both carry the actual solve time. The upsample fallback uses the observation interval. The external pacer and the queue of future solves each hold up to 8,192 samples. At 4 kHz, a 50 ms tick produces 200 solves. Backlogs older than two seconds are discarded with a warning. Pacing cannot prevent drops in a downstream subscription. Use matching reliable QoS and sufficient history on both ends for loss-sensitive tests, for example `-ros2-imu-pacing=substep -ros2-imu-qos=reliable:8192`.
