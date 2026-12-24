@@ -46,48 +46,73 @@ struct FSpan
 };
 
 /// The packet timing of a model and return count in the firing-time mode
-/// (one packet time per packet): packet i is timed d_i = FirstD + i * Step;
-/// the receiving driver adds f in [MinF, MaxF] to each point of a packet.
+/// (one packet time per packet), the UDP extension's PacketTimeLayout:
+/// packet k is timed d_k = floor((FirstNum + k * SpacingNum) / Den) ns after
+/// t_base + o_c (floor toward minus infinity; Den > 0, 1 unless the packet
+/// spacing is not a whole number of nanoseconds). The receiving driver adds
+/// f in [MinF, MaxF] to each point of a packet. The same-timestamp mode of the
+/// extension (every packet at t_base + o_c) is not used by the wall mode.
 struct FPacketTiming
 {
     int64_t PointsPerPacket = 0;  ///< points of the (non-compacted) cloud per packet
     int64_t Returns = 1;          ///< points per ray
-    int64_t FirstD = 0;
-    int64_t Step = 0;
+    int64_t FirstNum = 0;
+    int64_t SpacingNum = 0;
+    int64_t Den = 1;
     int64_t MinF = 0;
     int64_t MaxF = 0;
 };
 
+/// floor(Num / Den) for Den > 0, also for a negative Num (the extension's floorDiv).
+inline int64_t FloorDiv(int64_t Num, int64_t Den)
+{
+    int64_t Q = Num / Den;
+    if (Num % Den != 0 && Num < 0) --Q;
+    return Q;
+}
+
+/// d_k of packet k (k >= 0), in ns.
+inline int64_t PacketD(const FPacketTiming& T, int64_t K)
+{
+    // The numerator stays well inside int64 for any packet count PacketsFor accepts in practice
+    // (SpacingNum <= 2e8 ns, K < 2^31).
+    return FloorDiv(T.FirstNum + K * T.SpacingNum, T.Den);
+}
+
 /// The packet timing of the models the wall mode supports (nullopt
-/// otherwise). Packet sizes and data block times follow the UDP node's packet
-/// formats; f follows the receiving driver's firing tables (still to be
-/// measured on a running system).
+/// otherwise). Packet sizes and the numerators follow the UDP extension's
+/// packet formats (HesaiPandar128e4xPacketFormat.hpp, HesaiQt128c2xPacketFormat.hpp
+/// getPacketTimeLayout); f follows the receiving driver's firing tables (still to
+/// be measured on a running system).
 inline std::optional<FPacketTiming> FindTiming(const std::string& Model, bool bDualReturn)
 {
     const int64_t R = bDualReturn ? 2 : 1;
     if (Model == "HesaiPandar128E4X")
     {
-        // 2 data blocks of 128 points per packet, data block time 55,556 ns.
+        // 2 data blocks of 128 points per packet; fpp = 2 / R firings per packet; the packet time is the start
+        // of its last firing: floor(((k + 1) * fpp - 1) * 100 ms / 1800).
         // f: [45,724, 94,882] (dual), [-9,832, 94,882] (single).
-        return FPacketTiming{256, R, 55'556 * (2 / R - 1), 55'556 * 2 / R,
+        constexpr int64_t kRevolutionNs = 100'000'000;
+        const int64_t Fpp = 2 / R;
+        return FPacketTiming{256, R, (Fpp - 1) * kRevolutionNs, Fpp * kRevolutionNs, 1800,
                              bDualReturn ? 45'724 : -9'832, 94'882};
     }
     if (Model == "HesaiPandar128E4XHighRes" && bDualReturn)
     {
-        // 2 data blocks of 96 points per packet, data block time 27,778 ns.
-        return FPacketTiming{192, R, 0, 27'778, 43'346, 67'104};
+        // 2 data blocks of 96 points per packet, fpp = 1: floor(k * 100 ms / 3600).
+        return FPacketTiming{192, R, 0, 100'000'000, 3600, 43'346, 67'104};
     }
     if (Model == "HesaiQT128C2X")
     {
-        // 2 data blocks of 96 fired points per packet, data block time 111,110 ns.
+        // 2 data blocks of 96 fired points per packet, data block time 111,110 ns: spacing 111,110 * 2 / R.
         // f: [9,600, 165,075] (dual), [9,600, 220,630] (single).
-        return FPacketTiming{192, R, 0, 111'110 * 2 / R, 9'600, bDualReturn ? 165'075 : 220'630};
+        return FPacketTiming{192, R, 0, 111'110 * 2 / R, 1, 9'600, bDualReturn ? 165'075 : 220'630};
     }
     return std::nullopt;
 }
 
 /// The packet count of a capture of `Rays` rays: the UDP node's
-/// (ceil(Rays * Returns / PointsPerPacket)). 0 without rays.
+/// (ceil(Rays * Returns / PointsPerPacket), integer arithmetic). 0 without rays.
 inline int64_t PacketsFor(const FPacketTiming& T, int64_t Rays)
 {
     if (Rays <= 0 || T.PointsPerPacket <= 0) return 0;
@@ -96,15 +121,17 @@ inline int64_t PacketsFor(const FPacketTiming& T, int64_t Rays)
 }
 
 /// The span of a capture of `Rays` rays (PacketsFor packets). nullopt without
-/// rays.
+/// rays. d_k is not decreasing in k (SpacingNum >= 0), so MinD is packet 0 and
+/// MaxD the last packet.
 inline std::optional<FSpan> SpanFor(const FPacketTiming& T, int64_t Rays)
 {
     const int64_t Packets = PacketsFor(T, Rays);
     if (Packets <= 0) return std::nullopt;
-    const int64_t MaxD = T.FirstD + (Packets - 1) * T.Step;
+    const int64_t MinD = PacketD(T, 0);
+    const int64_t MaxD = PacketD(T, Packets - 1);
     FSpan S;
-    S.MinD = T.FirstD;
-    S.MinDF = T.FirstD + T.MinF;
+    S.MinD = MinD;
+    S.MinDF = MinD + T.MinF;
     S.MaxDF = MaxD + T.MaxF;
     return S;
 }

@@ -385,12 +385,13 @@ void FRGLBackendImpl::SetUpWallUdp(FRGLSession* Session, const FLidarDescription
     Session->UdpTiming = *Timing;
     UdpWallNames[Session->UdpStampLidar] = Session;
     RglBackendEmitLine(FString::Printf(
-        TEXT("rgl_udp_stamp mode=wall lidar=%s model=%s returns=%s points_per_packet=%lld first_d_ns=%lld "
-             "step_ns=%lld min_f_ns=%lld max_f_ns=%lld"),
+        TEXT("rgl_udp_stamp mode=wall lidar=%s model=%s returns=%s points_per_packet=%lld first_num=%lld "
+             "spacing_num=%lld den=%lld min_f_ns=%lld max_f_ns=%lld"),
         *FString(UTF8_TO_TCHAR(Session->UdpStampLidar.c_str())), *Desc.RglLidarModelName,
         *FString(UTF8_TO_TCHAR(Mode.c_str())),
-        static_cast<long long>(Timing->PointsPerPacket), static_cast<long long>(Timing->FirstD),
-        static_cast<long long>(Timing->Step), static_cast<long long>(Timing->MinF),
+        static_cast<long long>(Timing->PointsPerPacket), static_cast<long long>(Timing->FirstNum),
+        static_cast<long long>(Timing->SpacingNum), static_cast<long long>(Timing->Den),
+        static_cast<long long>(Timing->MinF),
         static_cast<long long>(Timing->MaxF)));
 }
 
